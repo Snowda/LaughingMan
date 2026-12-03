@@ -1,6 +1,6 @@
 //! Writes the static atlas alpha: fills the white face and marks where the front layer hides the ring.
 
-use crate::num::{f64_to_f32, u32_to_f32, u32_to_usize, usize_to_f64};
+use core_utils::num::{f64_to_f32, u32_to_f32, u32_to_usize, usize_to_f64};
 use bitvec::slice::BitSlice;
 use bitvec::vec::BitVec;
 use num_traits::ToPrimitive as _;
@@ -175,7 +175,7 @@ mod tests {
         apply_occluder, dilate, erode, face_circle, median_u8, silhouette_mask, stamp_silhouette, OCCLUDER_ALPHA,
     };
     use crate::logo::synthetic_static;
-    use crate::num::{u32_to_usize, usize_to_f64};
+    use core_utils::num::{u32_to_usize, usize_to_f64};
     use bitvec::slice::BitSlice;
     use bitvec::vec::BitVec;
 
@@ -371,7 +371,7 @@ mod tests {
         let mut buf: Vec<u8> = synthetic_static(SIZE, RANGE);
         stamp_silhouette(&mut buf, SIZE);
         assert!(rgb(&buf).eq(rgb(&before)), "the MSDF colour channels are preserved");
-        assert!(buf.chunks_exact(4).all(|p| p[3] % 255 == 0), "alpha is binary 0/255");
+        assert!(buf.as_chunks::<4>().0.iter().all(|p| p[3] % 255 == 0), "alpha is binary 0/255");
     }
 
     #[test]
@@ -428,11 +428,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs LAUGH_ATLAS=<baked png>; validates the silhouette on the real logo art"]
+    #[ignore = "needs a baked assets/static.mtsdf.png; validates the silhouette on the real logo art"]
     fn silhouette_on_the_real_atlas_is_sane() -> crate::error::Result<()> {
         use crate::error::Context as _;
-        let path: String = std::env::var("LAUGH_ATLAS").context("set LAUGH_ATLAS to a baked logo PNG")?;
-        let img: image::RgbaImage = image::open(&path).context("open atlas")?.to_rgba8();
+        let path: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/static.mtsdf.png");
+        let img: image::RgbaImage = image::open(path).context("open atlas")?.to_rgba8();
         let (w, _h) = img.dimensions();
         let mut buf: Vec<u8> = img.into_raw();
         let (px, py) = stamp_silhouette(&mut buf, w);

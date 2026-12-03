@@ -1,4 +1,5 @@
 //! GPU shaders written in Aspire's `dsl`. The macro lowers the Rust syntax to SPIR-V at compile time.
+//!
 //! `#[spirv_shader] mod passthrough` expands to `pub const PASSTHROUGH: aspire::ShaderModule`.
 //! `.spv` holds the lowered bytes, and `spirv-reader` reflects them to build the descriptor layout.
 //!
@@ -243,7 +244,7 @@ mod tests {
 #[cfg(all(test, feature = "integration_tests"))]
 mod gpu_tests {
     use super::PASSTHROUGH;
-    use crate::num::u32_to_usize;
+    use core_utils::num::u32_to_usize;
     use runtime::{Gpu, ImageFormat, ImageInput, RunError, render_texture};
 
     const EPS: f32 = 0.02;
@@ -263,7 +264,7 @@ mod gpu_tests {
         [pixels[base], pixels[base + 1], pixels[base + 2], pixels[base + 3]]
     }
 
-    fn close(a: [f32; 4], b: [f32; 4]) -> bool {
+    fn is_close(a: [f32; 4], b: [f32; 4]) -> bool {
         (0..4).all(|i| (a[i] - b[i]).abs() < EPS)
     }
 
@@ -292,9 +293,9 @@ mod gpu_tests {
         // This shows that the fragment samples the frame by position. A shader with a constant output fails the test.
         let top_left: [f32; 4] = pixel_at(&pixels, 0, 0);
         let top_right: [f32; 4] = pixel_at(&pixels, DIM - 1, 0);
-        assert!(close(top_left, [1.0, 0.0, 0.0, 1.0]), "left corner is red: {top_left:?}");
-        assert!(close(top_right, [0.0, 1.0, 0.0, 1.0]), "right corner is green: {top_right:?}");
-        assert!(!close(top_left, top_right), "output is spatially data-dependent");
+        assert!(is_close(top_left, [1.0, 0.0, 0.0, 1.0]), "left corner is red: {top_left:?}");
+        assert!(is_close(top_right, [0.0, 1.0, 0.0, 1.0]), "right corner is green: {top_right:?}");
+        assert!(!is_close(top_left, top_right), "output is spatially data-dependent");
         Ok(())
     }
 }

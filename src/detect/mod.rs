@@ -9,7 +9,7 @@ pub mod track;
 #[cfg(feature = "detect")]
 pub mod session;
 
-use crate::num::u32_to_f32;
+use core_utils::num::u32_to_f32;
 
 /// An axis-aligned face box in image pixels (top-left origin, y-down).
 #[derive(Clone, Copy, Debug, PartialEq)]
