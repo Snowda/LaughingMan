@@ -16,17 +16,19 @@ services:
     build:
       context: .
       dockerfile: Containerfile
-      # Aspire path deps live in the sibling repo, supplied as a named build context.
+      # Aspire (and its Barrel dep) live in sibling repos, supplied as named build contexts.
       additional_contexts:
         aspire: ../Aspire
+        barrel: ../Barrel
     image: laughing-man:latest
     # X11 apps expect the abstract-socket namespace of the host.
     ipc: host
     devices:
       - /dev/dri:/dev/dri        # GPU render nodes (Vulkan)
       - /dev/video0:/dev/video0  # webcam
+    # The distroless image has no `video` group; keep the host user's groups (video, render).
     group_add:
-      - video
+      - keep-groups
     environment:
       DISPLAY: ${DISPLAY:-:0}
       # Route audio to the host sound server (PulseAudio/PipeWire).

@@ -10,3 +10,6 @@ assets/**/*.mp4
 !README.md
 .release_gate.toml
 .gitignore
+# Container manifests: editing them must not invalidate `COPY . .` and force a full cargo rebuild.
+Containerfile
+podman-compose.yaml
