@@ -44,3 +44,15 @@ severity  = "low"
 kind      = "pulumi"
 policy    = "off"
 
+[[control]]
+id        = "LaughingMan::default.fuzz"
+title     = "No fuzz crate: file parsing is delegated to fuzzed upstream crates"
+assertion = "Repo override: LaughingMan reads only local files the person running it picks. image/png, usvg, ffmpeg (a separate process) and ONNX Runtime parse all of their bytes. First-party inputs are parse_size and the msdf_range float, both unit-tested, and the SCRFD model outputs, whose count and per-stride lengths are checked before decode."
+theme     = "other"
+gate      = "advisory"
+severity  = "low"
+evidence  = ["repo override", "src/logo.rs", "src/detect/scrfd.rs", "src/detect/session.rs"]
+[control.check]
+kind      = "fuzz"
+policy    = "off"
+
