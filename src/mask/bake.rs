@@ -1,27 +1,23 @@
-//! The fdsm bake pipeline: fit the shape, edge-color it, generate the MTSDF, sign + error-correct.
+//! The MSDF bake pipeline: fit the shape, edge-color it, generate the MTSDF, sign + error-correct.
 //! Output is RGBA8: RGB = multi-channel SDF (median = distance, 0.5 = edge), A = the true SDF.
 
-use anyhow::anyhow;
-use fdsm::bezier::Point;
-use fdsm::bezier::prepared::PreparedColoredShape;
-use fdsm::bezier::scanline::FillRule;
-use fdsm::correct_error::{ErrorCorrectionConfig, correct_error_mtsdf};
-use fdsm::render::correct_sign_mtsdf;
-use fdsm::shape::{Contour, Shape};
-use fdsm::transform::Transform;
+use crate::error::Error;
 use image::{ImageBuffer, Rgba, RgbaImage};
-use nalgebra::{Affine2, Matrix3};
-use rayon::prelude::*;
 
-use crate::num::Cast as _;
+use super::msdf::prepare::{Prepared, prepare};
+use super::msdf::scanline::FillRule;
+use super::msdf::segment::{Affine, Point};
+use super::msdf::shape::{ColoredContour, Contour, Shape};
+use super::msdf::{Generator, Mtsdf, bake_gpu, correct_error, correct_sign, generate};
+use core_utils::num::{float_to_int, u32_to_usize};
 
-// Edge-coloring corner threshold (sine of the angle) and RNG seed — msdfgen's `edgeColoringSimple`.
+// Corner threshold (sine of the angle) and RNG seed for edge colors, as in msdfgen's `edgeColoringSimple`.
 const SIN_ALPHA: f64 = 0.03;
 const SEED: u64 = 0;
-// Samples per segment when measuring the shape's bounding box.
+// Samples per segment for the shape's bounds.
 const BOUNDS_SAMPLES: u32 = 8;
 
-/// The SVG fill rule deciding inside/outside — must match the source (the logo is `fill-rule:evenodd`).
+/// The SVG fill rule that decides inside/outside. It must match the source (the logo is `fill-rule:evenodd`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fill {
     Nonzero,
@@ -29,7 +25,7 @@ pub enum Fill {
 }
 
 impl Fill {
-    fn to_fdsm(self) -> FillRule {
+    const fn to_rule(self) -> FillRule {
         match self {
             Fill::Nonzero => FillRule::Nonzero,
             Fill::EvenOdd => FillRule::Odd,
@@ -48,50 +44,46 @@ impl Default for BakeParams {
     fn default() -> Self {
         Self {
             size: 1024,
-            range: 8.0,
+            range: f64::from(crate::logo::DEFAULT_ATLAS_RANGE),
             fill: Fill::Nonzero,
         }
     }
 }
 
 /// Bakes `shape` (in SVG user units) into a `size`×`size` RGBA8 MTSDF, centered with a `range`-texel
-/// margin. Errors on a degenerate (zero-extent) shape.
-pub fn bake_shape(shape: Shape<Contour>, params: &BakeParams) -> anyhow::Result<RgbaImage> {
-    let frame = shape_bounds(&shape).ok_or_else(|| anyhow!("shape has no segments"))?;
-    bake_shape_in_frame(shape, params, frame)
+/// margin, on the CPU. Errors on a degenerate (zero-extent) shape.
+pub fn bake_shape(shape: Shape<Contour>, params: &BakeParams) -> crate::error::Result<RgbaImage> {
+    let frame: (f64, f64, f64, f64) = shape_bounds(&shape).ok_or_else(|| Error::msg("shape has no segments"))?;
+    bake_shape_in_frame(shape, params, frame, Generator::Cpu)
 }
 
-/// Like [`bake_shape`], but fits using `frame` (`(min_x,min_y,max_x,max_y)` in SVG units) as the extent.
+/// Like [`bake_shape`], but fits to `frame` (`(min_x,min_y,max_x,max_y)` in SVG units) as the extent.
 /// One shared `frame` across layers (their combined bounds) keeps separately-baked layers pixel-aligned.
 pub fn bake_shape_in_frame(
     mut shape: Shape<Contour>,
     params: &BakeParams,
     frame: (f64, f64, f64, f64),
-) -> anyhow::Result<RgbaImage> {
-    let transform = fit_transform_for_bounds(frame, params.size, params.range)?;
-    shape.transform(&transform);
+    generator: Generator<'_>,
+) -> crate::error::Result<RgbaImage> {
+    let (scale, tx, ty) = fit_params_for_bounds(frame, params.size, params.range)?;
+    shape.transform(&Affine::scale_translate(scale, tx, ty));
 
-    let colored = Shape::edge_coloring_simple(shape, SIN_ALPHA, SEED);
-    let prepared = colored.prepare();
+    let colored: Shape<ColoredContour> = shape.edge_coloring_simple(SIN_ALPHA, SEED);
+    let prepared: Prepared = prepare(&colored)?;
 
-    // MTSDF generation (per-texel min-distance) is the dominant cost; parallel over rows, identical to fdsm's sequential path.
-    let data = generate_mtsdf_parallel(&prepared, params.range, params.size);
-    let mut msdf = ImageBuffer::<Rgba<f32>, Vec<f32>>::from_raw(params.size, params.size, data)
-        .ok_or_else(|| anyhow!("MTSDF buffer size mismatch"))?;
-    // Sign + error correction are cheap relative to generation; kept sequential.
-    correct_sign_mtsdf(&mut msdf, &prepared, params.fill.to_fdsm());
-    correct_error_mtsdf(
-        &mut msdf,
-        &colored,
-        &prepared,
-        params.range,
-        &ErrorCorrectionConfig::default(),
-    );
-
+    // On the GPU the field stays on the device. The CPU runs the same stages, parallel over rows.
+    if let Generator::Gpu(kernels) = generator {
+        return bake_gpu(kernels, &colored, &prepared, params.range, params.size, params.fill.to_rule());
+    }
+    let data: Vec<f32> = generate(generator, &prepared, params.range, params.size)?;
+    let mut msdf: Mtsdf = ImageBuffer::from_raw(params.size, params.size, data)
+        .ok_or_else(|| Error::msg("MTSDF buffer size mismatch"))?;
+    correct_sign(&mut msdf, &prepared.segs, params.fill.to_rule());
+    correct_error(&mut msdf, &colored, &prepared, params.range);
     Ok(to_rgba8(&msdf))
 }
 
-/// The union bounding box of several layers' shapes in SVG user units, or `None` if all are empty.
+/// The union of the bounds of several layers' shapes in SVG user units, or `None` if all are empty.
 #[must_use]
 pub fn layers_bounds(layers: &[(Shape<Contour>, Fill)]) -> Option<(f64, f64, f64, f64)> {
     layers
@@ -100,73 +92,42 @@ pub fn layers_bounds(layers: &[(Shape<Contour>, Fill)]) -> Option<(f64, f64, f64
         .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
 }
 
-/// Bakes each layer into the shared `frame` and unions them, reproducing SVG fill semantics: a texel is
-/// inside if inside *any* path (overlaps combine instead of XOR-ing into holes; each path resolves its own
-/// holes first). A single layer keeps its full multi-channel MSDF; two or more union over the **true SDF**
-/// (alpha = real signed distance, so `max` is a real CSG union), written to all channels — corners soften.
+/// Bakes each layer into the shared `frame` and unions them to match SVG fill semantics.
+///
+/// A texel is inside if it is inside *any* path. Each path resolves its own holes first, so overlaps do not XOR into holes.
+/// One layer keeps its full multi-channel MSDF. More layers union over the **true SDF** (alpha = real signed
+/// distance, so `max` is a real CSG union) on all channels, so corners soften.
 pub fn bake_layers(
-    layers: Vec<(Shape<Contour>, Fill)>,
+    mut layers: impl ExactSizeIterator<Item = (Shape<Contour>, Fill)>,
     size: u32,
     range: f64,
     frame: (f64, f64, f64, f64),
-) -> anyhow::Result<RgbaImage> {
-    if layers.len() == 1 {
-        let mut layers = layers;
-        let (shape, fill) = layers.remove(0);
-        return bake_shape_in_frame(shape, &BakeParams { size, range, fill }, frame);
+    generator: Generator<'_>,
+) -> crate::error::Result<RgbaImage> {
+    if layers.len() == 1
+        && let Some((shape, fill)) = layers.next()
+    {
+        return bake_shape_in_frame(shape, &BakeParams { size, range, fill }, frame, generator);
     }
-    let mut union_sd = vec![0u8; (size * size).to_usize()];
+    let mut union_sd: Vec<u8> = vec![0u8; u32_to_usize(size * size)];
     for (shape, fill) in layers {
-        let img = bake_shape_in_frame(shape, &BakeParams { size, range, fill }, frame)?;
+        let img: RgbaImage = bake_shape_in_frame(shape, &BakeParams { size, range, fill }, frame, generator)?;
         for (u, px) in union_sd.iter_mut().zip(img.pixels()) {
-            *u = (*u).max(px[3]); // alpha = true SDF; max = union of the inside regions
+            *u = (*u).max(px[3]); // alpha is the true SDF, and max is the union of the inside regions.
         }
     }
-    let mut out = RgbaImage::new(size, size);
+    let mut out: RgbaImage = RgbaImage::new(size, size);
     for (px, &v) in out.pixels_mut().zip(&union_sd) {
         *px = Rgba([v, v, v, v]);
     }
     Ok(out)
 }
 
-// Data-parallel MTSDF generation, replicating fdsm's `sampler_mtsdf`: RGB = per-channel signed pseudo-
-// distance, A = true SDF, each `sd/range + 0.5` clamped. Rows parallel; `PreparedColoredShape` is `Sync`.
-fn generate_mtsdf_parallel(prepared: &PreparedColoredShape, range: f64, size: u32) -> Vec<f32> {
-    let width = size.to_usize();
-    let mut data = vec![0.0f32; width * width * 4];
-    let encode = |sd: f64| (sd / range + 0.5).clamp(0.0, 1.0).to_f32();
-    data.par_chunks_mut(width * 4)
-        .enumerate()
-        .for_each(|(y, row)| {
-            for x in 0..width {
-                let point = Point::new(x.to_f64() + 0.5, y.to_f64() + 0.5);
-                let [d_red, d_green, d_blue, d_min] = prepared.distance4(point);
-                let base = x * 4;
-                row[base] = encode(d_red.signed_pseudo_distance(point));
-                row[base + 1] = encode(d_green.signed_pseudo_distance(point));
-                row[base + 2] = encode(d_blue.signed_pseudo_distance(point));
-                row[base + 3] = encode(d_min.value.distance());
-            }
-        });
-    data
-}
-
-// The affine scaling `bounds` (aspect-preserved) to fit a `size²` atlas with a `range`-texel margin, centered.
-fn fit_transform_for_bounds(
-    bounds: (f64, f64, f64, f64),
-    size: u32,
-    range: f64,
-) -> anyhow::Result<Affine2<f64>> {
-    let (scale, tx, ty) = fit_params_for_bounds(bounds, size, range)?;
-    Ok(Affine2::from_matrix_unchecked(Matrix3::new(
-        scale, 0.0, tx, 0.0, scale, ty, 0.0, 0.0, 1.0,
-    )))
-}
-
-/// The uniform `(scale, tx, ty)` mapping SVG units → atlas texels: aspect-preserved, centered, `range` margin.
+/// The uniform `(scale, tx, ty)` map from SVG units to atlas texels: aspect-preserved, centered, `range` margin.
+///
 /// Exposed so a fidelity check can rasterize the source SVG into the same texel space as the MSDF.
-pub fn fit_params(shape: &Shape<Contour>, size: u32, range: f64) -> anyhow::Result<(f64, f64, f64)> {
-    let bounds = shape_bounds(shape).ok_or_else(|| anyhow!("shape has no segments"))?;
+pub fn fit_params(shape: &Shape<Contour>, size: u32, range: f64) -> crate::error::Result<(f64, f64, f64)> {
+    let bounds: (f64, f64, f64, f64) = shape_bounds(shape).ok_or_else(|| Error::msg("shape has no segments"))?;
     fit_params_for_bounds(bounds, size, range)
 }
 
@@ -175,37 +136,36 @@ pub fn fit_params_for_bounds(
     bounds: (f64, f64, f64, f64),
     size: u32,
     range: f64,
-) -> anyhow::Result<(f64, f64, f64)> {
+) -> crate::error::Result<(f64, f64, f64)> {
     let (min_x, min_y, max_x, max_y) = bounds;
     let (width, height) = (max_x - min_x, max_y - min_y);
-    let extent = width.max(height);
+    let extent: f64 = width.max(height);
     if extent <= 0.0 {
-        return Err(anyhow!("shape has zero extent"));
+        return Err(Error::msg("shape has zero extent"));
     }
-    let usable = f64::from(size) - 2.0 * range;
+    let usable: f64 = f64::from(size) - 2.0 * range;
     if usable <= 0.0 {
-        return Err(anyhow!("atlas size {size} too small for range {range}"));
+        return Err(Error::msg(format!("atlas size {size} too small for range {range}")));
     }
-    let scale = usable / extent;
-    // Center the scaled frame in the atlas.
-    let tx = (f64::from(size) - width * scale) / 2.0 - min_x * scale;
-    let ty = (f64::from(size) - height * scale) / 2.0 - min_y * scale;
+    let scale: f64 = usable / extent;
+    let tx: f64 = (f64::from(size) - width * scale) / 2.0 - min_x * scale;
+    let ty: f64 = (f64::from(size) - height * scale) / 2.0 - min_y * scale;
     Ok((scale, tx, ty))
 }
 
-/// The shape's bounding box `(min_x, min_y, max_x, max_y)` in SVG units (sampling each segment); `None` if empty.
+/// The shape's bounds `(min_x, min_y, max_x, max_y)` in SVG units, from samples of each segment. `None` if empty.
 #[must_use]
 pub fn shape_bounds(shape: &Shape<Contour>) -> Option<(f64, f64, f64, f64)> {
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    let mut any = false;
+    let mut min_x: f64 = f64::INFINITY;
+    let mut min_y: f64 = f64::INFINITY;
+    let mut max_x: f64 = f64::NEG_INFINITY;
+    let mut max_y: f64 = f64::NEG_INFINITY;
+    let mut any: bool = false;
     for contour in &shape.contours {
         for segment in &contour.segments {
             for i in 0..=BOUNDS_SAMPLES {
-                let t = f64::from(i) / f64::from(BOUNDS_SAMPLES);
-                let p = segment.get(t);
+                let t: f64 = f64::from(i) / f64::from(BOUNDS_SAMPLES);
+                let p: Point = segment.get(t);
                 min_x = min_x.min(p.x);
                 min_y = min_y.min(p.y);
                 max_x = max_x.max(p.x);
@@ -217,11 +177,11 @@ pub fn shape_bounds(shape: &Shape<Contour>) -> Option<(f64, f64, f64, f64)> {
     any.then_some((min_x, min_y, max_x, max_y))
 }
 
-// Converts the f32 MTSDF (channels in ~[0, 1]) to RGBA8 by clamping and scaling.
-fn to_rgba8(src: &ImageBuffer<Rgba<f32>, Vec<f32>>) -> RgbaImage {
-    let mut out = RgbaImage::new(src.width(), src.height());
+// Converts the f32 MTSDF (channels in ~[0, 1]) to RGBA8. Each channel is clamped, then scaled to 0..=255.
+pub(crate) fn to_rgba8(src: &ImageBuffer<Rgba<f32>, Vec<f32>>) -> RgbaImage {
+    let mut out: RgbaImage = RgbaImage::new(src.width(), src.height());
     for (x, y, px) in src.enumerate_pixels() {
-        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round().to_u8();
+        let q = |v: f32| float_to_int::<u8>((v.clamp(0.0, 1.0) * 255.0).round());
         out.put_pixel(x, y, Rgba([q(px[0]), q(px[1]), q(px[2]), q(px[3])]));
     }
     out
@@ -229,40 +189,39 @@ fn to_rgba8(src: &ImageBuffer<Rgba<f32>, Vec<f32>>) -> RgbaImage {
 
 #[cfg(test)]
 mod tests {
-    use super::{BakeParams, bake_shape};
+    use super::{BakeParams, Contour, Shape, bake_shape};
+    use crate::error::{Context as _, Result};
     use crate::mask::shape_from_svg;
-    use crate::num::Cast as _;
+    use core_utils::num::{float_to_int, u32_to_usize};
     use image::{Rgba, RgbaImage};
 
     const CIRCLE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="#000"/></svg>"##;
     const SQUARE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="10" y="10" width="80" height="80" fill="#000"/></svg>"##;
-    // Two overlapping squares as SEPARATE paths: one shape XORs the overlap into a hole; `bake_layers` unions them.
+    // Two squares that overlap, as SEPARATE paths. One shape XORs the overlap into a hole. `bake_layers` unions them.
     const TWO_SQUARES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M10 10 H60 V60 H10 Z" fill="#000"/><path d="M40 40 H90 V90 H40 Z" fill="#000"/></svg>"##;
 
     const SIZE: u32 = 64;
     const RANGE: f64 = 6.0;
 
     #[test]
-    fn bake_layers_unions_overlapping_paths_instead_of_xoring() {
+    fn bake_layers_unions_overlapping_paths_instead_of_xoring() -> Result<()> {
         use crate::mask::{bake_layers, layers_bounds, shape_from_svg, shapes_from_svg};
-        let merged = bake_shape(
-            shape_from_svg(TWO_SQUARES).expect("parse"),
-            &BakeParams { size: SIZE, range: RANGE, fill: super::Fill::EvenOdd },
-        )
-        .expect("bake");
+        let shape: Shape<Contour> = shape_from_svg(TWO_SQUARES).context("parse")?;
+        let merged: RgbaImage = bake_shape(shape, &BakeParams { size: SIZE, range: RANGE, fill: super::Fill::EvenOdd }).context("bake")?;
         assert!(median(merged.get_pixel(SIZE / 2, SIZE / 2)) < 0.5, "even-odd merge XORs the overlap");
 
-        let layers = shapes_from_svg(TWO_SQUARES).expect("layers");
+        let layers: Vec<(Shape<Contour>, super::Fill)> = shapes_from_svg(TWO_SQUARES).context("layers")?;
         assert_eq!(layers.len(), 2, "two separate paths");
-        let frame = layers_bounds(&layers).expect("bounds");
-        let unioned = bake_layers(layers, SIZE, RANGE, frame).expect("bake_layers");
+        let frame: (f64, f64, f64, f64) = layers_bounds(&layers).context("bounds: layers have no geometry")?;
+        let unioned: RgbaImage = bake_layers(layers.into_iter(), SIZE, RANGE, frame, crate::mask::msdf::Generator::Cpu).context("bake_layers")?;
         assert!(median(unioned.get_pixel(SIZE / 2, SIZE / 2)) > 0.5, "overlap is inside the union");
         assert!(median(unioned.get_pixel(SIZE / 4, SIZE / 4)) > 0.5, "first square body is inside");
+        Ok(())
     }
 
-    fn bake(svg: &[u8]) -> RgbaImage {
-        let shape = shape_from_svg(svg).expect("parse");
-        bake_shape(shape, &BakeParams { size: SIZE, range: RANGE, fill: super::Fill::Nonzero }).expect("bake")
+    fn bake(svg: &[u8]) -> Result<RgbaImage> {
+        let shape: Shape<Contour> = shape_from_svg(svg).context("parse")?;
+        bake_shape(shape, &BakeParams { size: SIZE, range: RANGE, fill: super::Fill::Nonzero }).context("bake")
     }
 
     // median(r, g, b) reconstructs the signed distance from the multi-channel SDF.
@@ -277,66 +236,72 @@ mod tests {
 
     // Steps outward along +x from the center until the median crosses 0.5 (the shape edge).
     fn crossing_radius_x(img: &RgbaImage, cx: u32, cy: u32) -> Option<u32> {
-        (0..(img.width() - cx)).find(|&r| median(&img.get_pixel(cx + r, cy)) < 0.5)
+        (0..(img.width() - cx)).find(|&r| median(img.get_pixel(cx + r, cy)) < 0.5)
     }
     fn crossing_radius_y(img: &RgbaImage, cx: u32, cy: u32) -> Option<u32> {
-        (0..(img.height() - cy)).find(|&r| median(&img.get_pixel(cx, cy + r)) < 0.5)
+        (0..(img.height() - cy)).find(|&r| median(img.get_pixel(cx, cy + r)) < 0.5)
     }
 
     #[test]
-    fn circle_inside_is_positive_outside_is_negative() {
-        let img = bake(CIRCLE);
-        let center = img.get_pixel(SIZE / 2, SIZE / 2);
-        let corner = img.get_pixel(1, 1);
+    fn circle_inside_is_positive_outside_is_negative() -> Result<()> {
+        let img: RgbaImage = bake(CIRCLE).context("bake circle")?;
+        let center: &Rgba<u8> = img.get_pixel(SIZE / 2, SIZE / 2);
+        let corner: &Rgba<u8> = img.get_pixel(1, 1);
         assert!(median(center) > 0.6, "center inside: {}", median(center));
         assert!(alpha(center) > 0.6, "center alpha inside: {}", alpha(center));
         assert!(median(corner) < 0.4, "corner outside: {}", median(corner));
         assert!(alpha(corner) < 0.4, "corner alpha outside: {}", alpha(corner));
+        Ok(())
     }
 
     #[test]
-    fn circle_field_is_isotropic() {
-        let img = bake(CIRCLE);
+    fn circle_field_is_isotropic() -> Result<()> {
+        let img: RgbaImage = bake(CIRCLE).context("bake circle")?;
         let (cx, cy) = (SIZE / 2, SIZE / 2);
-        let rx = crossing_radius_x(&img, cx, cy).expect("x crossing");
-        let ry = crossing_radius_y(&img, cx, cy).expect("y crossing");
-        assert!(rx.to_i64() - ry.to_i64() == 0 || (rx.to_i64() - ry.to_i64()).abs() <= 2, "rx={rx} ry={ry}");
-        assert!(rx > RANGE.to_u32(), "crossing {rx} must exceed the range");
+        let rx: u32 = crossing_radius_x(&img, cx, cy).context("x crossing")?;
+        let ry: u32 = crossing_radius_y(&img, cx, cy).context("y crossing")?;
+        assert!(i64::from(rx) - i64::from(ry) == 0 || (i64::from(rx) - i64::from(ry)).abs() <= 2, "rx={rx} ry={ry}");
+        assert!(rx > float_to_int::<u32>(RANGE), "crossing {rx} must exceed the range");
+        Ok(())
     }
 
     #[test]
-    fn square_fills_its_corners_where_the_circle_does_not() {
-        let circle = bake(CIRCLE);
-        let square = bake(SQUARE);
+    fn square_fills_its_corners_where_the_circle_does_not() -> Result<()> {
+        let circle: RgbaImage = bake(CIRCLE).context("bake circle")?;
+        let square: RgbaImage = bake(SQUARE).context("bake square")?;
         let (cx, cy) = (SIZE / 2, SIZE / 2);
-        let r = crossing_radius_x(&circle, cx, cy).expect("crossing");
+        let r: u32 = crossing_radius_x(&circle, cx, cy).context("crossing")?;
         // Diagonal point at 0.8r on each axis (dist 0.8r√2 ≈ 1.13r > r): outside the circle, inside the square.
-        let off = (f64::from(r) * 0.8).to_u32();
+        let off: u32 = float_to_int(f64::from(r) * 0.8);
         let (px, py) = (cx + off, cy + off);
         assert!(median(circle.get_pixel(px, py)) < 0.5, "circle corner is outside");
         assert!(median(square.get_pixel(px, py)) > 0.5, "square corner is inside");
+        Ok(())
     }
 
     #[test]
-    fn circle_and_square_bakes_differ() {
-        let circle = bake(CIRCLE);
-        let square = bake(SQUARE);
-        let differing = circle
+    fn circle_and_square_bakes_differ() -> Result<()> {
+        let circle: RgbaImage = bake(CIRCLE).context("bake circle")?;
+        let square: RgbaImage = bake(SQUARE).context("bake square")?;
+        let differing: usize = circle
             .pixels()
             .zip(square.pixels())
             .filter(|(a, b)| a != b)
             .count();
-        assert!(differing > (SIZE * SIZE / 20).to_usize(), "only {differing} pixels differ");
+        assert!(differing > u32_to_usize(SIZE * SIZE / 20), "only {differing} pixels differ");
+        Ok(())
     }
 }
 
-/// Fidelity: bake an SVG to MSDF, reconstruct coverage (`median > 0.5`), and compare (IoU) against an
+/// Fidelity: bake an SVG to MSDF and reconstruct coverage (`median > 0.5`). Compare it (IoU) against an
 /// independent resvg raster of the same SVG in the same texel space. High IoU proves faithful reproduction.
 #[cfg(test)]
 mod fidelity {
-    use super::{BakeParams, Fill, bake_shape, fit_params};
+    use super::{BakeParams, Contour, Fill, Shape, bake_shape, fit_params};
+    use crate::error::{Context as _, Result};
     use crate::mask::{shape_from_svg, svg_fill_rule};
-    use crate::num::Cast as _;
+    use core_utils::num::{f64_to_f32, usize_to_f64};
+    use bitvec::vec::BitVec;
     use resvg::tiny_skia::{Pixmap, Transform};
     use resvg::usvg::{Options, Tree};
 
@@ -346,75 +311,83 @@ mod fidelity {
     }
 
     // IoU between the baked MSDF inside-region and a resvg raster at the bake's fit and fill rule.
-    fn iou_msdf_vs_raster(svg: &[u8], fill: Fill, size: u32, range: f64) -> f64 {
-        let shape = shape_from_svg(svg).expect("parse svg");
-        let (scale, tx, ty) = fit_params(&shape, size, range).expect("fit");
-        let img = bake_shape(shape, &BakeParams { size, range, fill }).expect("bake");
-        let msdf: Vec<bool> = img
+    fn iou_msdf_vs_raster(svg: &[u8], fill: Fill, size: u32, range: f64) -> Result<f64> {
+        let shape: Shape<Contour> = shape_from_svg(svg).context("parse svg")?;
+        let (scale, tx, ty) = fit_params(&shape, size, range).context("fit")?;
+        let img: image::RgbaImage = bake_shape(shape, &BakeParams { size, range, fill }).context("bake")?;
+        let msdf: BitVec = img
             .pixels()
             .map(|p| median_u8(p[0], p[1], p[2]) > 127)
             .collect();
 
-        let tree = Tree::from_data(svg, &Options::default()).expect("usvg parse");
-        let mut pixmap = Pixmap::new(size, size).expect("pixmap");
-        let transform =
-            Transform::from_row(scale.to_f32(), 0.0, 0.0, scale.to_f32(), tx.to_f32(), ty.to_f32());
+        let tree: Tree = Tree::from_data(svg, &Options::default()).context("usvg parse")?;
+        let mut pixmap: Pixmap = Pixmap::new(size, size).with_context(|| format!("pixmap: cannot allocate {size}x{size}"))?;
+        let transform: Transform =
+            Transform::from_row(f64_to_f32(scale), 0.0, 0.0, f64_to_f32(scale), f64_to_f32(tx), f64_to_f32(ty));
         resvg::render(&tree, transform, &mut pixmap.as_mut());
-        let raster: Vec<bool> = pixmap.pixels().iter().map(|px| px.alpha() > 127).collect();
+        let raster: BitVec = pixmap.pixels().iter().map(|px| px.alpha() > 127).collect();
 
-        let inter = msdf.iter().zip(&raster).filter(|(a, b)| **a && **b).count();
-        let union = msdf.iter().zip(&raster).filter(|(a, b)| **a || **b).count();
+        let pairs = || msdf.iter().by_vals().zip(raster.iter().by_vals());
+        let inter: usize = pairs().filter(|&(a, b)| a && b).count();
+        let union: usize = pairs().filter(|&(a, b)| a || b).count();
         if union == 0 {
-            return 1.0;
+            return Ok(1.0);
         }
-        inter.to_f64() / union.to_f64()
+        Ok(usize_to_f64(inter) / usize_to_f64(union))
     }
 
     const CIRCLE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="#000"/></svg>"##;
     const DONUT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M10 10 H90 V90 H10 Z M35 35 V65 H65 V35 Z" fill="#000"/></svg>"##;
     const BLOB: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M20 50 C20 20 80 20 80 50 C80 80 20 80 20 50 Z" fill="#000"/></svg>"##;
-    // An evenodd donut: the SAME geometry as DONUT but both subpaths wound the same way, so only the
-    // even-odd rule yields the hole — proving the bake honors the SVG's fill rule.
+    // An evenodd donut with the SAME geometry as DONUT, but both subpaths wind the same way.
+    // Only the even-odd rule yields the hole. This proves that the bake honors the SVG's fill rule.
     const EVENODD_DONUT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M10 10 H90 V90 H10 Z M35 35 H65 V65 H35 Z" fill="#000" fill-rule="evenodd"/></svg>"##;
 
     #[test]
-    fn msdf_reproduces_a_curved_svg() {
-        assert!(iou_msdf_vs_raster(CIRCLE, Fill::Nonzero, 128, 8.0) > 0.95);
+    fn msdf_reproduces_a_curved_svg() -> Result<()> {
+        let iou: f64 = iou_msdf_vs_raster(CIRCLE, Fill::Nonzero, 128, 8.0).context("circle IoU")?;
+        assert!(iou > 0.95);
+        Ok(())
     }
 
     #[test]
-    fn msdf_reproduces_a_svg_with_a_hole() {
-        assert!(iou_msdf_vs_raster(DONUT, Fill::Nonzero, 128, 8.0) > 0.95);
+    fn msdf_reproduces_a_svg_with_a_hole() -> Result<()> {
+        let iou: f64 = iou_msdf_vs_raster(DONUT, Fill::Nonzero, 128, 8.0).context("donut IoU")?;
+        assert!(iou > 0.95);
+        Ok(())
     }
 
     #[test]
-    fn msdf_reproduces_a_cubic_bezier_blob() {
-        assert!(iou_msdf_vs_raster(BLOB, Fill::Nonzero, 128, 8.0) > 0.95);
+    fn msdf_reproduces_a_cubic_bezier_blob() -> Result<()> {
+        let iou: f64 = iou_msdf_vs_raster(BLOB, Fill::Nonzero, 128, 8.0).context("blob IoU")?;
+        assert!(iou > 0.95);
+        Ok(())
     }
 
     #[test]
-    fn detects_and_honors_the_evenodd_fill_rule() {
-        // The rule is auto-detected from the SVG, and the resvg raster (which also honors evenodd)
-        // matches — the hole is preserved. Baking this same SVG as nonzero would fill the hole.
+    fn detects_and_honors_the_evenodd_fill_rule() -> Result<()> {
+        // The rule comes from the SVG, and the resvg raster (which also honors evenodd) matches.
+        // So the hole stays. A nonzero bake of this same SVG would fill the hole.
         assert_eq!(svg_fill_rule(EVENODD_DONUT), Fill::EvenOdd);
-        let iou = iou_msdf_vs_raster(EVENODD_DONUT, svg_fill_rule(EVENODD_DONUT), 128, 8.0);
+        let iou: f64 = iou_msdf_vs_raster(EVENODD_DONUT, svg_fill_rule(EVENODD_DONUT), 128, 8.0).context("evenodd donut IoU")?;
         assert!(iou > 0.95, "evenodd donut IoU too low: {iou}");
+        Ok(())
     }
 
-    // Heavy + opt-in (`--features bake -- --ignored`): the full logo has thousands of segments, so the
-    // O(pixels·segments) bake takes minutes. The fast tests above prove the pipeline; this confirms the art.
+    // Opt-in (`--features bake -- --ignored`): the full logo's O(pixels·segments) bake takes minutes.
     #[test]
     #[ignore = "slow: bakes the full logo (minutes); run with --ignored"]
-    fn real_laughing_man_svg_bakes_faithfully_if_present() {
-        // The copyrighted logo isn't committed; runs only when the user drops `laugh.svg` in the crate root.
-        let path = std::path::Path::new("laugh.svg");
+    fn real_laughing_man_svg_bakes_faithfully_if_present() -> Result<()> {
+        // The copyrighted logo is not in the repo. The test runs only when the user puts `laugh.svg` in the crate root.
+        let path: &std::path::Path = std::path::Path::new("laugh.svg");
         if !path.exists() {
-            return;
+            return Ok(());
         }
-        let svg = std::fs::read(path).expect("read laugh.svg");
-        let fill = svg_fill_rule(&svg);
-        // 256² keeps the bake tractable; 0.88 tolerates thin sub-texel strokes at this resolution.
-        let iou = iou_msdf_vs_raster(&svg, fill, 256, 6.0);
+        let svg: Vec<u8> = std::fs::read(path).context("read laugh.svg")?;
+        let fill: Fill = svg_fill_rule(&svg);
+        // 256² keeps the bake tractable. 0.88 tolerates thin sub-texel strokes at this resolution.
+        let iou: f64 = iou_msdf_vs_raster(&svg, fill, 256, 6.0).context("laugh.svg IoU")?;
         assert!(iou > 0.88, "laugh.svg MSDF vs SVG raster IoU too low ({iou}, fill {fill:?})");
+        Ok(())
     }
 }

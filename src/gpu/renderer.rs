@@ -1,22 +1,29 @@
-//! The per-frame compositor renderer: owns the compositor pipeline, the video texture, the two MSDF
-//! atlases (uploaded once), the per-frame faces storage buffer, the descriptor set binding all five,
-//! and per-frame sync. `draw` uploads the RGB frame and the packed face instances, then records the
-//! compositor pass into the acquired swapchain image.
-#![allow(unsafe_code)]
+//! The per-frame compositor renderer. It owns the compositor pipeline, the video texture, and the two
+//! MSDF atlases, which it uploads once. It also owns the per-frame faces storage buffer, the binding
+//! set for all five, and per-frame sync. `draw` uploads the RGB frame and the packed face instances.
+//! Then it records the compositor pass into the acquired swapchain image. Every Vulkan call goes
+//! through Aspire's `runtime`, so this file has no `unsafe`.
 
-use anyhow::Context as _;
+use crate::error::Context as _;
 use ash::vk;
+use runtime::{
+    Acquired, Binding, BindingSet, ColorAttachment, Commands, Draw, FrameSync, Gpu, ImageIndex, ImageUse, MappedBuffer,
+    PendingSubmit, Presented, RenderPipeline, RunError, Semaphore, Swapchain, Texture, TextureSampler,
+};
 
-use crate::gpu::context::VkContext;
-use crate::gpu::pipeline::GraphicsPipeline;
-use crate::gpu::resources::{Buffer, Image, Sampler, Transition, transition_image};
-use crate::gpu::swapchain::{Acquired, Presented, Swapchain};
-use crate::num::Cast as _;
-use crate::overlay::{FACE_FLOATS, MAX_FACES};
+use core_utils::num::{u32_to_f32, u32_to_usize};
+use crate::overlay::{FACE_FLOATS, LOGO_FACE, LOGO_INK, MAX_FACES, PackedFaces};
 use crate::shaders::COMPOSITOR;
 
 const FULLSCREEN_TRIANGLE_VERTICES: u32 = 3;
 const RGBA_BYTES: u64 = 4;
+const RGBA8: vk::Format = vk::Format::R8G8B8A8_UNORM;
+const CLEAR_BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+// The faces storage buffer: MAX_FACES packed `FaceInstance`s.
+const FACE_BYTES: usize = MAX_FACES * FACE_FLOATS * size_of::<f32>();
+const _: () = assert!(size_of::<PackedFaces>() == FACE_BYTES, "the storage buffer holds exactly one PackedFaces");
+// f32 words in the compositor's `View` push block (letterbox 3, video size 2, pivot 2, ink 3, face 3).
+const VIEW_WORDS: usize = 13;
 
 /// What `draw` reports back to the event loop.
 pub enum DrawOutcome {
@@ -34,23 +41,23 @@ pub struct LogoAtlases<'a> {
 }
 
 /// The compositor renderer for one swapchain color format, capture resolution, and MSDF atlas size.
+/// Its GPU objects go back to the `Gpu` when it drops, so it must drop before the `Gpu`.
 pub struct Renderer {
-    device: ash::Device,
-    command_buffer: vk::CommandBuffer,
-    pipeline: GraphicsPipeline,
-    _sampler: Sampler,
-    video: Image,
-    video_staging: Buffer,
-    _static_msdf: Image,
-    _text_msdf: Image,
-    faces: Buffer,
-    descriptor_pool: vk::DescriptorPool,
-    descriptor_set: vk::DescriptorSet,
-    image_available: vk::Semaphore,
-    render_finished: vk::Semaphore,
-    // Reused RGB→RGBA and face-bytes scratch.
+    pipeline: RenderPipeline,
+    set: BindingSet,
+    video: Texture,
+    video_staging: MappedBuffer,
+    faces: MappedBuffer,
+    // The binding set holds descriptors of these, so they live as long as it does.
+    _sampler: TextureSampler,
+    _static_msdf: Texture,
+    _text_msdf: Texture,
+    image_available: Semaphore,
+    render_finished: Semaphore,
+    // The last frame's submission, waited on before the next frame reuses its buffers and semaphores.
+    pending: Option<PendingSubmit>,
+    // Reused RGB→RGBA scratch.
     rgba: Vec<u8>,
-    face_bytes: Vec<u8>,
     cap_width: u32,
     cap_height: u32,
     // Atlas-UV centre the text ring spins around (the logo's circle centre, offset by the cap brim).
@@ -58,359 +65,224 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// Builds the renderer: the compositor pipeline, the video texture + staging, the two
-    /// `msdf_size`² MSDF atlases (uploaded once from `static_rgba`/`text_rgba`), the faces storage
-    /// buffer, the five-binding descriptor set, and per-frame sync.
+    /// Builds the renderer with the compositor pipeline, the video texture and its host buffer, and
+    /// the two `msdf_size`² MSDF atlases. It uploads the atlases once from `static_rgba`/`text_rgba`.
+    /// It also builds the faces storage buffer, the binding set with five bindings, and per-frame sync.
     pub fn new(
-        ctx: &VkContext,
+        gpu: &Gpu,
         color_format: vk::Format,
         cap_width: u32,
         cap_height: u32,
         atlases: &LogoAtlases,
-    ) -> anyhow::Result<Self> {
-        let msdf_size = atlases.size;
-        let ring_pivot = atlases.ring_pivot;
-        let device = ctx.device.clone();
-        let pipeline = GraphicsPipeline::new(&device, COMPOSITOR.spv, color_format)?;
-        let sampler = Sampler::linear_clamp(&device)?;
+    ) -> crate::error::Result<Self> {
+        let msdf_size: u32 = atlases.size;
+        let pipeline: RenderPipeline =
+            RenderPipeline::new(gpu, COMPOSITOR.spv, &[color_format]).context("compositor pipeline")?;
+        let sampler: TextureSampler = TextureSampler::linear_clamp(gpu).context("sampler")?;
 
-        let sampled = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let video = Image::new(&device, &ctx.memory_properties, cap_width, cap_height, vk::Format::R8G8B8A8_UNORM, sampled)?;
-        let video_staging = Buffer::new(
-            &device,
-            &ctx.memory_properties,
+        let sampled: vk::ImageUsageFlags = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let video: Texture = Texture::new(gpu, cap_width, cap_height, RGBA8, sampled).context("video texture")?;
+        let video_staging: MappedBuffer = MappedBuffer::new(
+            gpu,
             u64::from(cap_width) * u64::from(cap_height) * RGBA_BYTES,
             vk::BufferUsageFlags::TRANSFER_SRC,
-        )?;
-        let static_msdf = Image::new(&device, &ctx.memory_properties, msdf_size, msdf_size, vk::Format::R8G8B8A8_UNORM, sampled)?;
-        let text_msdf = Image::new(&device, &ctx.memory_properties, msdf_size, msdf_size, vk::Format::R8G8B8A8_UNORM, sampled)?;
+        )
+        .context("video staging buffer")?;
+        let static_msdf: Texture = Texture::new(gpu, msdf_size, msdf_size, RGBA8, sampled).context("static atlas")?;
+        let text_msdf: Texture = Texture::new(gpu, msdf_size, msdf_size, RGBA8, sampled).context("text atlas")?;
+        let face_bytes: u64 = u64::try_from(FACE_BYTES).context("face buffer size exceeds u64")?;
+        let faces: MappedBuffer =
+            MappedBuffer::new(gpu, face_bytes, vk::BufferUsageFlags::STORAGE_BUFFER).context("faces buffer")?;
 
-        let faces = Buffer::new(
-            &device,
-            &ctx.memory_properties,
-            (MAX_FACES * FACE_FLOATS * 4).to_u64(),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-        )?;
+        upload_msdf_atlases(gpu, [(&static_msdf, atlases.static_rgba), (&text_msdf, atlases.text_rgba)])?;
 
-        // One-time upload of the two MSDF atlases via a transient command buffer.
-        upload_msdf_atlases(ctx, &device, &static_msdf, atlases.static_rgba, &text_msdf, atlases.text_rgba, msdf_size)?;
-
-        let (descriptor_pool, descriptor_set) = build_descriptor_set(&device, &pipeline)?;
-        write_descriptor_set(&device, descriptor_set, &video, &static_msdf, &text_msdf, &sampler, &faces);
-
-        let cmd_alloc = vk::CommandBufferAllocateInfo::default()
-            .command_pool(ctx.command_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: `cmd_alloc` references the live command pool.
-        let command_buffer = unsafe { device.allocate_command_buffers(&cmd_alloc) }.context("command buffer")?[0];
-
-        let sem_info = vk::SemaphoreCreateInfo::default();
-        // SAFETY: live device; semaphores freed in `Drop`.
-        let image_available = unsafe { device.create_semaphore(&sem_info, None) }.context("semaphore")?;
-        // SAFETY: as above.
-        let render_finished = unsafe { device.create_semaphore(&sem_info, None) }.context("semaphore")?;
+        let writes: [Binding<'_>; 5] = [
+            Binding::SampledImage { binding: 0, texture: &video },
+            Binding::Sampler { binding: 1, sampler: &sampler },
+            Binding::SampledImage { binding: 2, texture: &static_msdf },
+            Binding::SampledImage { binding: 3, texture: &text_msdf },
+            Binding::StorageBuffer { binding: 4, buffer: &faces },
+        ];
+        let set: BindingSet = BindingSet::new(gpu, &pipeline, 0, &writes).context("compositor binding set")?;
 
         Ok(Self {
-            device,
-            command_buffer,
             pipeline,
-            _sampler: sampler,
+            set,
             video,
             video_staging,
+            faces,
+            _sampler: sampler,
             _static_msdf: static_msdf,
             _text_msdf: text_msdf,
-            faces,
-            descriptor_pool,
-            descriptor_set,
-            image_available,
-            render_finished,
-            rgba: Vec::with_capacity((cap_width * cap_height * 4).to_usize()),
-            face_bytes: Vec::with_capacity(MAX_FACES * FACE_FLOATS * 4),
+            image_available: Semaphore::new(gpu).context("semaphore")?,
+            render_finished: Semaphore::new(gpu).context("semaphore")?,
+            pending: None,
+            rgba: Vec::with_capacity(u32_to_usize(cap_width * cap_height * 4)),
             cap_width,
             cap_height,
-            ring_pivot,
+            ring_pivot: atlases.ring_pivot,
         })
     }
 
-    /// Uploads the `width`×`height` RGB frame and the packed face instances (`MAX_FACES *
-    /// FACE_FLOATS` floats), then draws the composite into the swapchain. `NeedRecreate` on a stale
-    /// swapchain. Frames whose size differs from the texture are skipped.
+    /// Uploads the `width`×`height` RGB frame and the packed face instances, then draws the composite
+    /// into the swapchain. `NeedRecreate` on a stale swapchain. Frames whose size differs from the texture are skipped.
     pub fn draw(
         &mut self,
-        ctx: &VkContext,
+        gpu: &Gpu,
         swapchain: &Swapchain,
         rgb: &[u8],
         width: u32,
         height: u32,
-        face_floats: &[f32],
-    ) -> anyhow::Result<DrawOutcome> {
+        faces: &PackedFaces,
+    ) -> crate::error::Result<DrawOutcome> {
         if width != self.cap_width || height != self.cap_height {
             return Ok(DrawOutcome::Presented);
         }
-        // SAFETY: fully drain the previous frame so the command buffer / semaphores / host-visible
-        // buffers are free to reuse.
-        unsafe { self.device.device_wait_idle() }.context("device_wait_idle")?;
+        // Wait for the previous frame, so its host-visible buffers and semaphores are free to reuse.
+        self.finish(gpu)?;
 
-        self.expand_to_rgba(rgb);
-        self.video_staging.write(&self.rgba)?;
-        self.face_bytes.clear();
-        for f in face_floats {
-            self.face_bytes.extend_from_slice(&f.to_le_bytes());
-        }
-        self.faces.write(&self.face_bytes)?;
+        self.stage_frame(gpu, rgb, faces)?;
 
-        let image_index = match swapchain.acquire(self.image_available)? {
+        let index: ImageIndex = match swapchain.acquire(gpu, self.image_available.raw()).context("acquiring an image")? {
             Acquired::Image(index) => index,
             Acquired::OutOfDate => return Ok(DrawOutcome::NeedRecreate),
         };
-        let swap_image = swapchain.image(image_index);
-        let swap_view = swapchain.view(image_index);
-        let extent = swapchain.extent;
-        let cmd = self.command_buffer;
+        let image: vk::Image = swapchain.image(ImageIndex(index.0)).context("the acquired image")?;
+        let target: ColorAttachment = ColorAttachment {
+            view: swapchain.view(ImageIndex(index.0)).context("the acquired image's view")?,
+            extent: swapchain.extent(),
+            clear: CLEAR_BLACK,
+        };
+        let push: [[u8; 4]; VIEW_WORDS] = view_push(swapchain.extent(), (self.cap_width, self.cap_height), self.ring_pivot);
+        let sync: FrameSync<'_> = FrameSync {
+            wait: Some((&self.image_available, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)),
+            signal: Some(&self.render_finished),
+        };
+        let pending: PendingSubmit =
+            gpu.submit_frame(sync, |commands| self.record_frame(commands, image, target, &push)).context("submitting the frame")?;
+        self.pending = Some(pending);
 
-        // SAFETY: the device is idle; `cmd` is owned and not in flight.
-        unsafe {
-            self.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).context("reset")?;
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.begin_command_buffer(cmd, &begin).context("begin")?;
-            self.record_video_upload(cmd);
-            self.record_pass(cmd, swap_image, swap_view, extent);
-            self.device.end_command_buffer(cmd).context("end")?;
-        }
-
-        let wait = [self.image_available];
-        let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-        let cmds = [cmd];
-        let signal = [self.render_finished];
-        let submit = vk::SubmitInfo::default()
-            .wait_semaphores(&wait)
-            .wait_dst_stage_mask(&wait_stages)
-            .command_buffers(&cmds)
-            .signal_semaphores(&signal);
-        // SAFETY: `submit` references live locals; `cmd` was just recorded.
-        unsafe {
-            self.device.queue_submit(ctx.queue, &[submit], vk::Fence::null()).context("submit")?;
-        }
-
-        match swapchain.present(ctx.queue, image_index, self.render_finished)? {
+        match swapchain.present(gpu, index, self.render_finished.raw()).context("presenting")? {
             Presented::Ok => Ok(DrawOutcome::Presented),
             Presented::Stale => Ok(DrawOutcome::NeedRecreate),
         }
     }
 
-    // Records the video-texture upload: transition to TRANSFER_DST, copy staging, → SHADER_READ.
-    unsafe fn record_video_upload(&self, cmd: vk::CommandBuffer) {
-        transition_image(&self.device, cmd, self.video.raw(), &Transition {
-            old_layout: vk::ImageLayout::UNDEFINED,
-            new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            src_stage: vk::PipelineStageFlags::TOP_OF_PIPE,
-            dst_stage: vk::PipelineStageFlags::TRANSFER,
-            src_access: vk::AccessFlags::empty(),
-            dst_access: vk::AccessFlags::TRANSFER_WRITE,
-        });
-        let region = copy_region(self.cap_width, self.cap_height);
-        // SAFETY: `cmd` is recording; buffer/image live; the region outlives the call.
-        unsafe {
-            self.device.cmd_copy_buffer_to_image(cmd, self.video_staging.raw(), self.video.raw(), vk::ImageLayout::TRANSFER_DST_OPTIMAL, std::slice::from_ref(&region));
+    /// Waits for the last submitted frame and frees its fence and command buffer. Call it before the `Gpu` drops.
+    pub fn finish(&mut self, gpu: &Gpu) -> crate::error::Result<()> {
+        match self.pending.take() {
+            Some(previous) => gpu.wait_submit(previous).context("waiting for the previous frame"),
+            None => Ok(()),
         }
-        transition_image(&self.device, cmd, self.video.raw(), &Transition {
-            old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            src_stage: vk::PipelineStageFlags::TRANSFER,
-            dst_stage: vk::PipelineStageFlags::FRAGMENT_SHADER,
-            src_access: vk::AccessFlags::TRANSFER_WRITE,
-            dst_access: vk::AccessFlags::SHADER_READ,
-        });
     }
 
-    // Records the compositor pass into the swapchain image.
-    unsafe fn record_pass(&self, cmd: vk::CommandBuffer, swap_image: vk::Image, swap_view: vk::ImageView, extent: vk::Extent2D) {
-        transition_image(&self.device, cmd, swap_image, &Transition {
-            old_layout: vk::ImageLayout::UNDEFINED,
-            new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            src_stage: vk::PipelineStageFlags::TOP_OF_PIPE,
-            dst_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            src_access: vk::AccessFlags::empty(),
-            dst_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-        });
+    fn stage_frame(&mut self, gpu: &Gpu, rgb: &[u8], faces: &PackedFaces) -> crate::error::Result<()> {
+        self.expand_to_rgba(rgb);
+        self.video_staging.write(gpu, &self.rgba).context("writing the video frame")?;
+        let bytes: [[[u8; 4]; 9]; 8] = faces.map(|face| face.map(f32::to_le_bytes));
+        self.faces.write(gpu, bytes.as_flattened().as_flattened()).context("writing the faces")
+    }
 
-        let clear = vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } };
-        let attachment = vk::RenderingAttachmentInfo::default()
-            .image_view(swap_view)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(clear);
-        let color_attachments = [attachment];
-        let rendering = vk::RenderingInfo::default()
-            .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent })
-            .layer_count(1)
-            .color_attachments(&color_attachments);
-
-        let viewport = vk::Viewport { x: 0.0, y: 0.0, width: extent.width.to_f32(), height: extent.height.to_f32(), min_depth: 0.0, max_depth: 1.0 };
-        let scissor = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent };
-
-        // Aspect-preserving letterbox: window fragment → video pixel. `View` = [inv_fit, off_x,
-        // off_y, vid_w, vid_h].
-        let (sw, sh) = (extent.width.to_f32(), extent.height.to_f32());
-        let (vw, vh) = (self.cap_width.to_f32(), self.cap_height.to_f32());
-        let fit = (sw / vw).min(sh / vh);
-        let (px, py) = self.ring_pivot;
-        let view = [1.0 / fit, (sw - vw * fit) * 0.5, (sh - vh * fit) * 0.5, vw, vh, px, py];
-        let mut push = [0u8; 28];
-        for (i, f) in view.iter().enumerate() {
-            push[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
-        }
-
-        // SAFETY: `cmd` is recording; all referenced objects are live for the calls.
-        unsafe {
-            self.device.cmd_begin_rendering(cmd, &rendering);
-            self.device.cmd_set_viewport(cmd, 0, &[viewport]);
-            self.device.cmd_set_scissor(cmd, 0, &[scissor]);
-            self.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline.raw());
-            self.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline.layout(), 0, &[self.descriptor_set], &[]);
-            self.device.cmd_push_constants(cmd, self.pipeline.layout(), vk::ShaderStageFlags::FRAGMENT, 0, &push);
-            self.device.cmd_draw(cmd, FULLSCREEN_TRIANGLE_VERTICES, 1, 0, 0);
-            self.device.cmd_end_rendering(cmd);
-        }
-
-        transition_image(&self.device, cmd, swap_image, &Transition {
-            old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            new_layout: vk::ImageLayout::PRESENT_SRC_KHR,
-            src_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            dst_stage: vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-            src_access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-            dst_access: vk::AccessFlags::empty(),
-        });
+    // The frame's commands: video upload, then the compositor pass into the swapchain image.
+    fn record_frame(
+        &self,
+        commands: &mut Commands<'_>,
+        swap_image: vk::Image,
+        target: ColorAttachment,
+        push: &[[u8; 4]; VIEW_WORDS],
+    ) -> Result<(), RunError> {
+        commands.image_barrier(self.video.raw(), ImageUse::UNDEFINED, ImageUse::TRANSFER_DST);
+        commands.copy_buffer_to_texture(&self.video_staging, &self.video)?;
+        commands.image_barrier(self.video.raw(), ImageUse::TRANSFER_DST, ImageUse::FRAGMENT_SAMPLED);
+        commands.image_barrier(swap_image, ImageUse::UNDEFINED, ImageUse::COLOR_ATTACHMENT);
+        let draw: Draw<'_> = Draw {
+            pipeline: &self.pipeline,
+            sets: &[&self.set],
+            push_constants: push.as_flattened(),
+            vertices: FULLSCREEN_TRIANGLE_VERTICES,
+        };
+        commands.render(target, &[draw])?;
+        commands.image_barrier(swap_image, ImageUse::COLOR_ATTACHMENT, ImageUse::PRESENT);
+        Ok(())
     }
 
     fn expand_to_rgba(&mut self, rgb: &[u8]) {
         self.rgba.clear();
-        for px in rgb.chunks_exact(3) {
-            self.rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        for &[r, g, b] in rgb.as_chunks::<3>().0 {
+            self.rgba.extend_from_slice(&[r, g, b, 255]);
         }
     }
 }
 
-impl Drop for Renderer {
-    fn drop(&mut self) {
-        // SAFETY: drain the device before destroying sync/descriptor objects; the RAII resource
-        // fields drop afterwards.
-        unsafe {
-            let _ = self.device.device_wait_idle();
-            self.device.destroy_semaphore(self.image_available, None);
-            self.device.destroy_semaphore(self.render_finished, None);
-            self.device.destroy_descriptor_pool(self.descriptor_pool, None);
-        }
-    }
+// The compositor's `View` push constant, in the shader's field order. First the letterbox that keeps
+// the aspect (window fragment → video pixel), then the ring pivot, then the logo ink and face colours.
+fn view_push(extent: vk::Extent2D, (cap_width, cap_height): (u32, u32), (px, py): (f32, f32)) -> [[u8; 4]; VIEW_WORDS] {
+    let (sw, sh) = (u32_to_f32(extent.width), u32_to_f32(extent.height));
+    let (vw, vh) = (u32_to_f32(cap_width), u32_to_f32(cap_height));
+    let fit: f32 = (sw / vw).min(sh / vh);
+    let [ir, ig, ib] = LOGO_INK;
+    let [fr, fg, fb] = LOGO_FACE;
+    [1.0 / fit, (sw - vw * fit) * 0.5, (sh - vh * fit) * 0.5, vw, vh, px, py, ir, ig, ib, fr, fg, fb].map(f32::to_le_bytes)
 }
 
-fn copy_region(width: u32, height: u32) -> vk::BufferImageCopy {
-    let subresource = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-    vk::BufferImageCopy::default()
-        .image_subresource(subresource)
-        .image_extent(vk::Extent3D { width, height, depth: 1 })
-}
-
-// Uploads both MSDF atlases into their images via a transient command buffer submitted once.
-fn upload_msdf_atlases(
-    ctx: &VkContext,
-    device: &ash::Device,
-    static_msdf: &Image,
-    static_rgba: &[u8],
-    text_msdf: &Image,
-    text_rgba: &[u8],
-    size: u32,
-) -> anyhow::Result<()> {
-    let staging_size = u64::from(size) * u64::from(size) * RGBA_BYTES;
-    let static_staging = Buffer::new(device, &ctx.memory_properties, staging_size, vk::BufferUsageFlags::TRANSFER_SRC)?;
-    let text_staging = Buffer::new(device, &ctx.memory_properties, staging_size, vk::BufferUsageFlags::TRANSFER_SRC)?;
-    static_staging.write(static_rgba)?;
-    text_staging.write(text_rgba)?;
-
-    let alloc = vk::CommandBufferAllocateInfo::default()
-        .command_pool(ctx.command_pool)
-        .level(vk::CommandBufferLevel::PRIMARY)
-        .command_buffer_count(1);
-    // SAFETY: valid command pool.
-    let cmd = unsafe { device.allocate_command_buffers(&alloc) }.context("upload cmd")?[0];
-    let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-    // SAFETY: `cmd` is freshly allocated and not in flight.
-    unsafe {
-        device.begin_command_buffer(cmd, &begin).context("begin upload")?;
-        for (image, staging) in [(static_msdf, &static_staging), (text_msdf, &text_staging)] {
-            transition_image(device, cmd, image.raw(), &Transition {
-                old_layout: vk::ImageLayout::UNDEFINED,
-                new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                src_stage: vk::PipelineStageFlags::TOP_OF_PIPE,
-                dst_stage: vk::PipelineStageFlags::TRANSFER,
-                src_access: vk::AccessFlags::empty(),
-                dst_access: vk::AccessFlags::TRANSFER_WRITE,
-            });
-            let region = copy_region(size, size);
-            device.cmd_copy_buffer_to_image(cmd, staging.raw(), image.raw(), vk::ImageLayout::TRANSFER_DST_OPTIMAL, std::slice::from_ref(&region));
-            transition_image(device, cmd, image.raw(), &Transition {
-                old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                src_stage: vk::PipelineStageFlags::TRANSFER,
-                dst_stage: vk::PipelineStageFlags::FRAGMENT_SHADER,
-                src_access: vk::AccessFlags::TRANSFER_WRITE,
-                dst_access: vk::AccessFlags::SHADER_READ,
-            });
-        }
-        device.end_command_buffer(cmd).context("end upload")?;
-        let cmds = [cmd];
-        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-        device.queue_submit(ctx.queue, &[submit], vk::Fence::null()).context("submit upload")?;
-        device.device_wait_idle().context("await upload")?;
-        device.free_command_buffers(ctx.command_pool, &[cmd]);
-    }
+// Uploads each MSDF atlas into its texture in one submission, waits for it, and frees the staging buffers.
+fn upload_msdf_atlases(gpu: &Gpu, atlases: [(&Texture, &[u8]); 2]) -> crate::error::Result<()> {
+    let staged: Vec<(&Texture, MappedBuffer)> = atlases
+        .into_iter()
+        .map(|(texture, rgba)| {
+            let size: u64 = u64::try_from(rgba.len()).context("atlas size exceeds u64")?;
+            let mut staging: MappedBuffer =
+                MappedBuffer::new(gpu, size, vk::BufferUsageFlags::TRANSFER_SRC).context("atlas staging buffer")?;
+            staging.write(gpu, rgba).context("writing an atlas")?;
+            Ok((texture, staging))
+        })
+        .collect::<crate::error::Result<_>>()?;
+    gpu.run_commands(|commands| {
+        staged.iter().try_for_each(|(texture, staging)| {
+            commands.image_barrier(texture.raw(), ImageUse::UNDEFINED, ImageUse::TRANSFER_DST);
+            commands.copy_buffer_to_texture(staging, texture)?;
+            commands.image_barrier(texture.raw(), ImageUse::TRANSFER_DST, ImageUse::FRAGMENT_SAMPLED);
+            Ok(())
+        })
+    })
+    .context("uploading the MSDF atlases")?;
+    drop(staged);
+    gpu.wait_idle().context("freeing the atlas staging buffers")?;
     Ok(())
 }
 
-// Creates the descriptor pool + set for the compositor's bindings (3 sampled images, 1 sampler,
-// 1 storage buffer).
-fn build_descriptor_set(device: &ash::Device, pipeline: &GraphicsPipeline) -> anyhow::Result<(vk::DescriptorPool, vk::DescriptorSet)> {
-    let sizes = [
-        vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(3),
-        vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLER).descriptor_count(1),
-        vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1),
-    ];
-    let pool_info = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes);
-    // SAFETY: live locals; freed in `Renderer::Drop`.
-    let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }.context("descriptor pool")?;
-    let set_layouts = [pipeline.set_layout()];
-    let alloc = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&set_layouts);
-    // SAFETY: `alloc` references the just-created pool/layout.
-    let set = unsafe { device.allocate_descriptor_sets(&alloc) }.context("allocate set")?[0];
-    Ok((pool, set))
-}
+#[cfg(test)]
+mod tests {
+    use super::view_push;
+    use core_utils::num::u32_to_usize;
+    use crate::overlay::{LOGO_FACE, LOGO_INK};
+    use crate::shaders::COMPOSITOR;
+    use ash::vk;
+    use spirv_reader::ReadError;
 
-// Writes the five compositor bindings into `set`. Image handles are stable, so this runs once.
-fn write_descriptor_set(
-    device: &ash::Device,
-    set: vk::DescriptorSet,
-    video: &Image,
-    static_msdf: &Image,
-    text_msdf: &Image,
-    sampler: &Sampler,
-    faces: &Buffer,
-) {
-    let read_only = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-    let video_info = [vk::DescriptorImageInfo::default().image_view(video.view()).image_layout(read_only)];
-    let sampler_info = [vk::DescriptorImageInfo::default().sampler(sampler.raw())];
-    let static_info = [vk::DescriptorImageInfo::default().image_view(static_msdf.view()).image_layout(read_only)];
-    let text_info = [vk::DescriptorImageInfo::default().image_view(text_msdf.view()).image_layout(read_only)];
-    let faces_info = [vk::DescriptorBufferInfo::default().buffer(faces.raw()).offset(0).range(vk::WHOLE_SIZE)];
+    fn is_close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-5
+    }
 
-    let writes = [
-        vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&video_info),
-        vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler_info),
-        vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&static_info),
-        vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&text_info),
-        vk::WriteDescriptorSet::default().dst_set(set).dst_binding(4).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&faces_info),
-    ];
-    // SAFETY: `writes` references live locals; the set and all handles are valid.
-    unsafe { device.update_descriptor_sets(&writes, &[]) };
+    #[test]
+    fn view_push_fills_the_shaders_whole_push_block() -> Result<(), ReadError> {
+        let push: [[u8; 4]; 13] = view_push(vk::Extent2D { width: 1920, height: 1080 }, (1280, 720), (0.5, 0.5));
+        let ranges: Vec<spirv_reader::PushConstantRange> = spirv_reader::read(COMPOSITOR.spv)?.push_constant_ranges();
+        assert!(
+            ranges.iter().map(|r| (r.offset, u32_to_usize(r.size))).eq([(0, push.as_flattened().len())]),
+            "one push block, exactly the packed `View` size: {ranges:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn view_push_letterboxes_and_carries_pivot_then_palette() {
+        // 640x480 video in a 1920x1080 window: height limits, fit = 2.25, side bars of (1920-1440)/2 = 240.
+        let v: [f32; 13] = view_push(vk::Extent2D { width: 1920, height: 1080 }, (640, 480), (0.4, 0.6)).map(f32::from_le_bytes);
+        assert!(is_close(v[0], 1.0 / 2.25) && is_close(v[1], 240.0) && is_close(v[2], 0.0), "letterbox: {:?}", &v[..3]);
+        assert!(is_close(v[3], 640.0) && is_close(v[4], 480.0), "video size: {:?}", &v[3..5]);
+        assert!(is_close(v[5], 0.4) && is_close(v[6], 0.6), "ring pivot: {:?}", &v[5..7]);
+        assert!(v[7..10].iter().map(|f| f.to_bits()).eq(LOGO_INK.map(f32::to_bits)), "ink: {:?}", &v[7..10]);
+        assert!(v[10..13].iter().map(|f| f.to_bits()).eq(LOGO_FACE.map(f32::to_bits)), "face: {:?}", &v[10..13]);
+    }
 }

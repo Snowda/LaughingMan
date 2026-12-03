@@ -11,22 +11,22 @@ license = "MIT"
 default-run = "laughing-man"
 
 # Dependencies are added per phase (see PLAN.md); Phase 0 is CLI + webcam capture only. Later
-# phases add ort (detection), ash/winit/spirv-reader (GPU presenter), and fdsm/usvg (the MSDF
+# phases add ort (detection), ash/winit/spirv-reader (GPU presenter), and usvg (the MSDF
 # bake, which becomes the `laughing-bake` bin).
 
 [dependencies]
 # CLI parsing.
-clap = { version = "4.6.8", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 # Webcam capture via the native backend (Media Foundation on Windows). Raw (YUYV) frames only —
 # `default-features = false` drops nokhwa's default `decoding` feature, so no mozjpeg (IJG-licensed)
 # MJPEG decoder is pulled in.
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-native"] }
-# Error propagation at the binary's top level: a derived error enum (`crate::error`).
-thiserror = "2.0.21"
 # Thin single-word refcounted RGB frame handed to the detector thread (8-byte handle, not
 # `Arc<[u8]>`'s 16). See src/gpu/present.rs `DetectionInput`.
 triomphe = "0.1.17"
-# Checked float→int conversion (`NumCast`: None on NaN/out-of-range) behind `crate::num::float_to_int`.
+# Lint-clean numeric conversions (`core_utils::num`). Path dep — CoreUtils is checked out beside this repo.
+core_utils = { package = "CoreUtils", path = "../CoreUtils", version = "0.2.0", features = ["num"] }
+# Checked f64→usize in the silhouette ray march (`ToPrimitive`).
 num-traits = "0.2.19"
 # Packed bit masks for the silhouette flood-fill and morphology (release_gate bans `Vec<bool>`).
 bitvec = "1.1.1"
@@ -39,12 +39,13 @@ macros = { path = "../Aspire/crates/macros", version = "0.1.2" }
 aspire = { path = "../Aspire/crates/aspire", version = "0.1.2" }
 spirv-reader = { path = "../Aspire/crates/spirv-reader", version = "0.1.2", features = ["ash"] }
 
-# Vulkan presenter: ash is the Vulkan binding; ash-window creates the surface from the winit
-# window (raw-window-handle bridges the two); winit owns the window + event loop.
+# Vulkan presenter: Aspire's `runtime` owns the instance, surface, device, swapchain and every GPU object
+# (its `window` feature makes the surface from the winit window); ash names the `vk::*` types it takes;
+# winit owns the window + event loop.
 ash = "0.38.0"
-ash-window = "0.13.0"
-raw-window-handle = "0.6.2"
 winit = "0.30.13"
+# Prints runtime's validation-layer messages (it routes them into `tracing`) to stderr in debug builds.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 # PNG decode of baked MTSDF atlases loaded at runtime (and the bake's PNG output under `bake`).
 image = "0.25.10"
 # The atlas's tEXt `msdf_range` chunk (written by the bake, read at load); `image` exposes no PNG text.
@@ -56,21 +57,19 @@ ffmpeg-sidecar = "2.7.0"
 # gracefully to silent video when no output device or audio stream is available.
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-isomp4", "symphonia-aac"] }
 
-# GPU render verification (feature `integration_tests` only): Aspire's headless Vulkan runner, used
-# to render a shader offscreen and read the pixels back. Skips cleanly when no Vulkan device exists
-# (`Gpu::new` → None). Optional so the default build never pulls ash/Vulkan.
-runtime = { path = "../Aspire/crates/runtime", version = "0.1.2", optional = true }
+# Aspire's Vulkan runner: the windowed presenter (`src/gpu`), the GPU render tests (`integration_tests`) and
+# the bake's GPU MTSDF kernel (`bake`). `Gpu::new` → None with no Vulkan device, so tests and the bake fall
+# back or skip.
+runtime = { path = "../Aspire/crates/runtime", version = "0.1.2", features = ["window"] }
 
-# MSDF bake toolchain (feature `bake` only): fdsm generates the multi-channel SDF, usvg parses the
-# logo SVG into fillable paths, nalgebra supplies the fit transform, image writes the PNG atlas.
+# MSDF bake toolchain (feature `bake` only): usvg parses the logo SVG into fillable paths, the
+# in-tree fdsm fork (`src/mask/msdf`) generates the multi-channel SDF, image writes the PNG atlas.
 # Optional + feature-gated so the runtime app (presenter) never pulls this heavier toolchain.
-fdsm = { version = "0.8.0", optional = true }
-usvg = { version = "0.48.1", optional = true }
-nalgebra = { version = "0.34.2", optional = true }
+usvg = { version = "0.50.0", optional = true }
 # Independent SVG rasterizer (usvg + tiny-skia), used by the bake fidelity test to compare the MSDF
 # output against a ground-truth render of the source SVG. Version-aligned with `usvg`.
-resvg = { version = "0.48.1", optional = true }
-# Data-parallel MSDF generation: the per-texel distance field is embarrassingly parallel.
+resvg = { version = "0.50.0", optional = true }
+# Parallel CPU MSDF generation: the fdsm-exact reference, and the fallback with no f64 GPU.
 rayon = { version = "1.12.0", optional = true }
 
 # SCRFD ONNX inference (feature `detect` only): the ort ONNX Runtime wrapper. Optional so the
@@ -82,10 +81,10 @@ ort = { version = "2.0.0-rc.15", optional = true, default-features = false, feat
 [features]
 # Compiles the GPU render tests (offscreen render + readback via runtime). Off by default so a plain
 # `cargo test` and the coverage build stay light and need no Vulkan device.
-integration_tests = ["dep:runtime"]
+integration_tests = []
 # Compiles the MSDF bake toolchain (the `laughing-bake` bin + `mask` module). Off by default so the
-# runtime app build never pulls fdsm/usvg.
-bake = ["dep:fdsm", "dep:usvg", "dep:nalgebra", "dep:resvg", "dep:rayon"]
+# runtime app build never pulls usvg.
+bake = ["dep:usvg", "dep:resvg", "dep:rayon", "aspire/cpu_optin"]
 # Compiles the SCRFD ONNX session (the `detect::session` module). Off by default so the runtime app
 # and coverage build don't pull ONNX Runtime. The pure decode + NMS are always compiled and tested.
 detect = ["dep:ort"]
