@@ -1,15 +1,30 @@
-//! Crate error type: a `thiserror` enum plus a `Context` trait for anyhow-style `.context()`.
+//! Crate error type and a `Context` trait for anyhow-style `.context()`.
 
 use std::fmt;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-#[derive(thiserror::Error)]
 pub enum Error {
-    #[error("{0}")]
     Message(String),
-    #[error("{message}: {source}")]
     Context { message: String, source: BoxError },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Message(message) => f.write_str(message),
+            Error::Context { message, source } => write!(f, "{message}: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Message(_) => None,
+            Error::Context { source, .. } => Some(source.as_ref()),
+        }
+    }
 }
 
 impl Error {

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use crate::error::{Context as _, Error};
 use ffmpeg_sidecar::command::FfmpegCommand;
+use ffmpeg_sidecar::event::{FfmpegEvent, LogLevel};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 use crate::capture::{Frame, FrameSource};
@@ -55,6 +56,9 @@ impl VideoFile {
     /// Opens `path` and makes sure an ffmpeg binary is available.
     /// It blocks until the first frame, so the dimensions are known.
     pub fn open(path: &Path) -> crate::error::Result<Self> {
+        if !path.is_file() {
+            return Err(Error::msg(format!("video file not found: {}", path.display())));
+        }
         // ffmpeg-sidecar gives an `anyhow::Error` with no `std::error::Error` impl. Keep only its message.
         ffmpeg_sidecar::download::auto_download()
             .map_err(|e| Error::msg(format!("obtaining an ffmpeg binary: {e}")))?;
@@ -110,7 +114,16 @@ fn decode_loop(
     };
 
     let mut announced: bool = false;
-    for frame in iter.filter_frames() {
+    let mut errors: Vec<String> = Vec::new();
+    let frames = iter.filter_map(|event: FfmpegEvent| match event {
+        FfmpegEvent::OutputFrame(frame) => Some(frame),
+        FfmpegEvent::Error(e) | FfmpegEvent::Log(LogLevel::Error | LogLevel::Fatal, e) => {
+            errors.push(e);
+            None
+        }
+        _ => None,
+    });
+    for frame in frames {
         if !announced {
             let _ = meta_tx.send(Ok((frame.width, frame.height)));
             announced = true;
@@ -128,7 +141,8 @@ fn decode_loop(
         }
     }
     if !announced {
-        let _ = meta_tx.send(Err(Error::msg("no frames decoded from the video")));
+        let detail: String = errors.join("; ");
+        let _ = meta_tx.send(Err(Error::msg(format!("no frames decoded from the video: {detail}"))));
     }
 }
 

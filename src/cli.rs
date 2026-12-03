@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -19,11 +20,11 @@ pub struct Cli {
     )]
     pub size: Option<(u32, u32)>,
 
-    #[arg(long, help = "List available capture devices and exit.")]
-    pub list: bool,
+    #[arg(long = "list", help = "List available capture devices and exit.")]
+    pub should_list: bool,
 
-    #[arg(long, help = "Print capture dimensions and the measured rate to stdout instead of opening a window.")]
-    pub probe: bool,
+    #[arg(long = "probe", help = "Print capture dimensions and the measured rate to stdout instead of opening a window.")]
+    pub should_probe: bool,
 
     #[arg(
         long,
@@ -31,8 +32,8 @@ pub struct Cli {
     )]
     pub video: Option<PathBuf>,
 
-    #[arg(long, help = "Present a synthetic scrolling test pattern instead of the webcam (no camera needed).")]
-    pub test_pattern: bool,
+    #[arg(long = "test-pattern", help = "Present a synthetic scrolling test pattern instead of the webcam (no camera needed).")]
+    pub uses_test_pattern: bool,
 
     #[arg(long, help = "Exit after presenting this many frames (for smoke tests); default runs until the window closes.")]
     pub present_frames: Option<u32>,
@@ -62,21 +63,80 @@ pub struct Cli {
     pub frames: u32,
 }
 
-fn parse_size(raw: &str) -> Result<(u32, u32), String> {
-    let (w, h) = raw
-        .split_once(['x', 'X'])
-        .ok_or_else(|| format!("expected WIDTHxHEIGHT, got `{raw}`"))?;
-    let width = w.trim().parse::<u32>().map_err(|e| e.to_string())?;
-    let height = h.trim().parse::<u32>().map_err(|e| e.to_string())?;
+/// Why clap rejects a `--size` value. Clap prints the raw value next to this message.
+#[derive(Debug, PartialEq, Eq)]
+enum SizeError {
+    NoSeparator,
+    Number(std::num::ParseIntError),
+    Zero,
+}
+
+impl fmt::Display for SizeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SizeError::NoSeparator => f.write_str("expected WIDTHxHEIGHT"),
+            SizeError::Number(e) => fmt::Display::fmt(e, f),
+            SizeError::Zero => f.write_str("width and height must both be non-zero"),
+        }
+    }
+}
+
+impl std::error::Error for SizeError {}
+
+impl From<std::num::ParseIntError> for SizeError {
+    fn from(e: std::num::ParseIntError) -> Self {
+        SizeError::Number(e)
+    }
+}
+
+fn parse_size(raw: &str) -> Result<(u32, u32), SizeError> {
+    let (w, h) = raw.split_once(['x', 'X']).ok_or(SizeError::NoSeparator)?;
+    let width: u32 = w.trim().parse::<u32>()?;
+    let height: u32 = h.trim().parse::<u32>()?;
     if width == 0 || height == 0 {
-        return Err("width and height must both be non-zero".to_owned());
+        return Err(SizeError::Zero);
     }
     Ok((width, height))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_size;
+    use super::{Cli, SizeError, parse_size};
+    use clap::Parser;
+
+    #[test]
+    fn the_mode_flags_keep_their_spelling_and_default_off() {
+        let on: Cli = Cli::parse_from(["laughing-man", "--list", "--probe", "--test-pattern"]);
+        let off: Cli = Cli::parse_from(["laughing-man"]);
+        assert_eq!((on.should_list, on.should_probe, on.uses_test_pattern), (true, true, true));
+        assert_eq!((off.should_list, off.should_probe, off.uses_test_pattern), (false, false, false));
+    }
+
+    #[test]
+    fn each_rejection_names_its_cause() {
+        assert_eq!(parse_size("640-480"), Err(SizeError::NoSeparator));
+        assert_eq!(parse_size("0x480"), Err(SizeError::Zero));
+        assert!(matches!(parse_size("wide x 480"), Err(SizeError::Number(_))), "non-numeric width");
+        assert_eq!(
+            parse_size("640-480").err().map(|e| e.to_string()).as_deref(),
+            Some("expected WIDTHxHEIGHT"),
+            "message clap shows after the raw value"
+        );
+    }
+
+    #[test]
+    fn number_error_is_transparent_and_zero_has_its_message() {
+        use std::error::Error as _;
+        let inner: String = "wide".parse::<u32>().err().map(|e| e.to_string()).unwrap_or_default();
+        let err: Option<SizeError> = parse_size("wide x 480").err();
+        assert_eq!(err.as_ref().map(ToString::to_string), Some(inner), "Number shows the ParseIntError text");
+        assert!(err.is_some_and(|e| e.source().is_none()), "transparent: no extra source layer");
+        assert_eq!(
+            parse_size("0x480").err().map(|e| e.to_string()).as_deref(),
+            Some("width and height must both be non-zero"),
+            "Zero message"
+        );
+    }
 
     #[test]
     fn parses_lowercase_x() {

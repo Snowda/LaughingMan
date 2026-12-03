@@ -3,7 +3,8 @@
 
 use crate::detect::nms::nms;
 use crate::detect::{Bbox, Detection, Landmarks};
-use crate::num::{float_to_int, u32_to_f32, u32_to_usize, usize_to_f32};
+use crate::error::Error;
+use core_utils::num::{float_to_int, u32_to_f32, u32_to_usize, usize_to_f32};
 
 pub const INPUT_SIZE: usize = 640;
 // The three feature-map strides of SCRFD, in the order of its outputs.
@@ -69,19 +70,36 @@ pub fn distance2kps(cx: f32, cy: f32, d: &[f32; 10]) -> Landmarks {
     lm
 }
 
-/// Decodes the raw outputs of one stride in letterbox space. Anchor centers are `(col*stride, row*stride)`.
-/// The order is row-major with `num_anchors` innermost. Keeps anchors with a score ≥ `score_threshold`.
+/// Errors unless the three heads hold exactly 1, 4 and 10 values per anchor of a `feat_w`×`feat_h` map.
+fn check_stride(raw: StrideOutputs<'_>, stride: usize, num_anchors: usize) -> crate::error::Result<()> {
+    let (scores, bbox, kps, feat_w, feat_h) = raw;
+    let n: usize = feat_w * feat_h * num_anchors;
+    let got: [usize; 3] = [scores.len(), bbox.len(), kps.len()];
+    let want: [usize; 3] = [n, n * 4, n * 10];
+    if got != want {
+        return Err(Error::msg(format!(
+            "stride {stride} outputs have {got:?} values (scores, bbox, kps) but a {feat_w}x{feat_h} map with \
+             {num_anchors} anchors needs {want:?}; is this a SCRFD `*_kps` model?"
+        )));
+    }
+    Ok(())
+}
+
+/// Decodes the raw outputs of one stride in letterbox space. Errors if the head lengths do not match the map.
+///
+/// Anchor centers are `(col*stride, row*stride)`, row-major with `num_anchors` innermost. Keeps anchors
+/// with a score ≥ `score_threshold`. See [`check_stride`] for the length rule.
 pub fn decode_stride<'a>(
     raw: StrideOutputs<'a>,
     stride: usize,
     num_anchors: usize,
     score_threshold: f32,
-) -> impl Iterator<Item = Detection> + 'a {
-    let (scores, bbox, kps, feat_w, feat_h) = raw;
+) -> crate::error::Result<impl Iterator<Item = Detection> + 'a> {
+    check_stride(raw, stride, num_anchors)?;
+    let (scores, bbox, kps, feat_w, _) = raw;
     let stride_f: f32 = usize_to_f32(stride);
-    scores
+    Ok(scores
         .iter()
-        .take(feat_w * feat_h * num_anchors)
         .enumerate()
         .filter(move |&(_, &score)| score >= score_threshold)
         .map(move |(idx, &score)| {
@@ -90,7 +108,7 @@ pub fn decode_stride<'a>(
             let d: [f32; 4] = std::array::from_fn(|k| bbox[idx * 4 + k] * stride_f);
             let kd: [f32; 10] = std::array::from_fn(|k| kps[idx * 10 + k] * stride_f);
             Detection { bbox: distance2bbox(cx, cy, d), score, landmarks: distance2kps(cx, cy, &kd) }
-        })
+        }))
 }
 
 /// Maps a detection from letterbox space back to source pixels. It divides by the scale, with no offset.
@@ -113,22 +131,25 @@ pub fn rescale(mut det: Detection, scale: f32) -> Detection {
 pub type StrideOutputs<'a> = (&'a [f32], &'a [f32], &'a [f32], usize, usize);
 
 /// Decodes all strides, applies NMS, and rescales to source pixels. `per_stride[i]` ↔ `STRIDES[i]`.
-#[must_use]
+/// Errors if any stride's head lengths do not match its map.
 pub fn assemble(
     per_stride: &[StrideOutputs; STRIDES.len()],
     scale: f32,
     score_threshold: f32,
     nms_threshold: f32,
-) -> Vec<Detection> {
+) -> crate::error::Result<Vec<Detection>> {
     let mut all: Vec<Detection> = per_stride
         .iter()
         .zip(STRIDES)
-        .flat_map(|(&raw, stride)| decode_stride(raw, stride, NUM_ANCHORS, score_threshold))
+        .map(|(&raw, stride)| decode_stride(raw, stride, NUM_ANCHORS, score_threshold))
+        .collect::<crate::error::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
         .collect();
     let kept: usize = nms(&mut all, nms_threshold);
     all.truncate(kept);
     all.iter_mut().for_each(|det| *det = rescale(*det, scale));
-    all
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -138,6 +159,7 @@ mod tests {
         preprocess, rescale,
     };
     use crate::detect::{Bbox, Detection};
+    use crate::error::Result;
 
     #[test]
     fn distance2bbox_offsets_from_center() {
@@ -155,62 +177,97 @@ mod tests {
     }
 
     #[test]
-    fn decode_stride_single_anchor_hand_computed() {
+    fn decode_stride_single_anchor_hand_computed() -> Result<()> {
         // 1x1 map, stride 8, one anchor at (0,0). Preds [1,1,1,1]*8 give box (-8,-8,8,8). The score passes.
         let scores: [f32; 1] = [0.9];
         let bbox: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
         let kps: [f32; 10] = [0.0; 10];
-        let mut dets = decode_stride((&scores, &bbox, &kps, 1, 1), 8, 1, 0.5);
+        let mut dets = decode_stride((&scores, &bbox, &kps, 1, 1), 8, 1, 0.5)?;
         assert_eq!(dets.next().map(|d| d.bbox), Some(Bbox { x1: -8.0, y1: -8.0, x2: 8.0, y2: 8.0 }));
         assert!(dets.next().is_none(), "exactly one anchor decoded");
+        Ok(())
     }
 
     #[test]
-    fn decode_stride_drops_below_threshold() {
+    fn decode_stride_drops_below_threshold() -> Result<()> {
         assert!(
-            decode_stride((&[0.3], &[1.0; 4], &[0.0; 10], 1, 1), 8, 1, 0.5).next().is_none(),
+            decode_stride((&[0.3], &[1.0; 4], &[0.0; 10], 1, 1), 8, 1, 0.5)?.next().is_none(),
             "below-threshold anchor dropped"
         );
+        Ok(())
     }
 
     #[test]
-    fn decode_stride_anchor_centers_follow_col_row() {
+    fn decode_stride_anchor_centers_follow_col_row() -> Result<()> {
         // 2x2 map, stride 10, one anchor. All scores pass. Each box is a point at (col*10, row*10).
         let scores: [f32; 4] = [1.0; 4];
         let bbox: [f32; 16] = [0.0; 16];
         let kps: [f32; 40] = [0.0; 40];
         assert!(
-            decode_stride((&scores, &bbox, &kps, 2, 2), 10, 1, 0.5)
+            decode_stride((&scores, &bbox, &kps, 2, 2), 10, 1, 0.5)?
                 .map(|d| (d.bbox.x1, d.bbox.y1))
                 .eq([(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)]),
             "anchor centers are row-major (col*10, row*10)"
         );
+        Ok(())
     }
 
     #[test]
-    fn decode_stride_rows_follow_feat_w_on_a_wide_map() {
+    fn decode_stride_rows_follow_feat_w_on_a_wide_map() -> Result<()> {
         let mut scores: [f32; 12] = [0.0; 12];
         scores[9] = 0.9;
         assert!(
-            decode_stride((&scores, &[0.0; 48], &[0.0; 120], 3, 2), 10, 2, 0.5)
+            decode_stride((&scores, &[0.0; 48], &[0.0; 120], 3, 2), 10, 2, 0.5)?
                 .map(|d| (d.bbox.x1, d.bbox.y1))
                 .eq([(10.0, 10.0)]),
             "3x2 map, 2 anchors: anchor 9 is cell 4 = (col 1, row 1)"
         );
+        Ok(())
     }
 
     #[test]
-    fn decode_stride_two_anchors_share_a_center() {
+    fn decode_stride_two_anchors_share_a_center() -> Result<()> {
         // 1x1 map, 2 anchors: both at center (0,0), distinct scores, both kept.
         let scores: [f32; 2] = [0.9, 0.8];
         let bbox: [f32; 8] = [0.0; 8];
         let kps: [f32; 20] = [0.0; 20];
         assert!(
-            decode_stride((&scores, &bbox, &kps, 1, 1), 8, 2, 0.5)
+            decode_stride((&scores, &bbox, &kps, 1, 1), 8, 2, 0.5)?
                 .map(|d| d.bbox.x1 == 0.0 && d.bbox.y1 == 0.0)
                 .eq([true, true]),
             "both anchors kept, both at the cell center"
         );
+        Ok(())
+    }
+
+    // The error for one 1x1, 1-anchor stride whose heads have `scores`, `bbox` and `kps` values.
+    fn stride_error(scores: usize, bbox: usize, kps: usize) -> Option<String> {
+        let (s, b, k) = (vec![0.9f32; scores], vec![0.0f32; bbox], vec![0.0f32; kps]);
+        decode_stride((&s, &b, &k, 1, 1), 8, 1, 0.5).err().map(|e| e.to_string())
+    }
+
+    #[test]
+    fn decode_stride_rejects_a_short_head_instead_of_indexing_past_it() {
+        assert_eq!(stride_error(1, 4, 10), None, "exact lengths decode");
+        assert!(stride_error(1, 3, 10).is_some(), "short bbox head");
+        assert!(stride_error(1, 4, 0).is_some(), "missing kps head (a non-kps model)");
+        assert!(stride_error(2, 4, 10).is_some(), "extra scores: wrong anchor count or map size");
+        assert_eq!(
+            stride_error(1, 0, 10).as_deref(),
+            Some(
+                "stride 8 outputs have [1, 0, 10] values (scores, bbox, kps) but a 1x1 map with 1 anchors \
+                 needs [1, 4, 10]; is this a SCRFD `*_kps` model?"
+            ),
+            "the message names the stride, both length triples and the likely cause"
+        );
+    }
+
+    #[test]
+    fn assemble_fails_when_any_stride_is_malformed() {
+        let ok: ([f32; 2], [f32; 8], [f32; 20]) = ([0.9, 0.1], [0.0; 8], [0.0; 20]);
+        let per_stride: [super::StrideOutputs; 3] = [(&ok.0, &ok.1, &ok.2, 1, 1), (&ok.0, &ok.1, &[], 1, 1), (&[], &[], &[], 0, 0)];
+        let err: Option<String> = assemble(&per_stride, 1.0, 0.5, 0.4).err().map(|e| e.to_string());
+        assert!(err.as_deref().is_some_and(|e| e.starts_with("stride 16 ")), "the bad stride is named: {err:?}");
     }
 
     #[test]
@@ -247,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn assemble_merges_strides_nms_and_rescales() {
+    fn assemble_merges_strides_nms_and_rescales() -> Result<()> {
         // Strides 8 and 16, each 1x1 with 2 anchors. Anchor 0 gives the same box on both. Anchor 1 fails.
         // NMS keeps the 0.9 box. Then rescale(0.5) doubles it to ±16.
         let s8: ([f32; 2], [f32; 8], [f32; 20]) = ([0.9f32, 0.1], [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0], [0.0f32; 20]);
@@ -257,9 +314,10 @@ mod tests {
             (&s16.0, &s16.1, &s16.2, 1, 1),
             (&[], &[], &[], 0, 0),
         ];
-        let dets: Vec<Detection> = assemble(&per_stride, 0.5, 0.5, 0.4);
+        let dets: Vec<Detection> = assemble(&per_stride, 0.5, 0.5, 0.4)?;
         assert_eq!(dets.len(), 1, "NMS collapses the duplicate box");
         assert!((dets[0].score - 0.9).abs() < 1e-6);
         assert_eq!(dets[0].bbox, Bbox { x1: -16.0, y1: -16.0, x2: 16.0, y2: 16.0 });
+        Ok(())
     }
 }
