@@ -19,7 +19,7 @@ pub struct OneEuro {
 
 impl OneEuro {
     #[must_use]
-    pub fn new(min_cutoff: f32, beta: f32) -> Self {
+    pub const fn new(min_cutoff: f32, beta: f32) -> Self {
         Self {
             min_cutoff,
             beta,
@@ -63,7 +63,7 @@ pub struct OneEuroPoint {
 
 impl OneEuroPoint {
     #[must_use]
-    pub fn new(min_cutoff: f32, beta: f32) -> Self {
+    pub const fn new(min_cutoff: f32, beta: f32) -> Self {
         Self {
             x: OneEuro::new(min_cutoff, beta),
             y: OneEuro::new(min_cutoff, beta),
@@ -78,7 +78,7 @@ impl OneEuroPoint {
 #[cfg(test)]
 mod tests {
     use super::OneEuro;
-    use crate::num::usize_to_f32;
+    use core_utils::num::usize_to_f32;
 
     const DT: f32 = 1.0 / 30.0;
 

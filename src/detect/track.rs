@@ -1,5 +1,7 @@
-//! Face tracks: the layer that covers detector gaps. A constant-velocity Kalman filter per face
-//! predicts through missed detections ("coast"), so the mask does not drop when the detector blinks.
+//! Face tracks: the layer that covers detector gaps.
+//!
+//! A constant-velocity Kalman filter per face predicts through missed detections ("coast"), so the
+//! mask does not drop when the detector blinks.
 //! Greedy IoU association ties detections to tracks in the ByteTrack style.
 //! High-confidence detections start tracks, and low-confidence ones keep them alive.
 //! A fade ramps the mask out over the last part of the coast window, so it does not pop.
@@ -29,7 +31,7 @@ pub struct Kf1d {
 }
 
 impl Kf1d {
-    fn new(p0: f32, q: f32, r: f32) -> Self {
+    const fn new(p0: f32, q: f32, r: f32) -> Self {
         Self {
             p: p0,
             v: 0.0,
@@ -174,7 +176,7 @@ struct Track {
     landmarks: Landmarks,
     hits: u32,
     coast_time: f32,
-    confirmed: bool,
+    is_confirmed: bool,
 }
 
 impl Track {
@@ -193,7 +195,7 @@ pub struct Tracker {
 
 impl Tracker {
     #[must_use]
-    pub fn new(params: TrackerParams) -> Self {
+    pub const fn new(params: TrackerParams) -> Self {
         Self {
             tracks: Vec::new(),
             next_id: 0,
@@ -241,7 +243,7 @@ impl Tracker {
         let params: TrackerParams = self.params;
         self.tracks
             .iter()
-            .filter(|t| t.confirmed)
+            .filter(|t| t.is_confirmed)
             .map(|t| TrackOutput {
                 id: t.id,
                 bbox: t.kf.bbox(),
@@ -297,7 +299,7 @@ impl Tracker {
         track.hits += 1;
         track.coast_time = 0.0;
         if track.hits >= self.params.min_hits {
-            track.confirmed = true;
+            track.is_confirmed = true;
         }
     }
 
@@ -317,7 +319,7 @@ impl Tracker {
             landmarks,
             hits: 1,
             coast_time: 0.0,
-            confirmed: self.params.min_hits <= 1,
+            is_confirmed: self.params.min_hits <= 1,
         });
     }
 }
