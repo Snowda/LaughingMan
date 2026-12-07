@@ -3,7 +3,7 @@ name = "laughing-man"
 version = "0.1.1"
 authors = ["Conor Forde"]
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 repository = "https://github.com/Snowda/LaughingMan"
 description = "Overlays the Ghost in the Shell 'Laughing Man' logo on faces in webcam/video, on the GPU."
 keywords = ["laughing-man", "gits", "face-detection", "msdf", "vulkan"]
@@ -52,7 +52,7 @@ image = "0.25.10"
 png = "0.18.1"
 # Video-file input: wraps a standalone ffmpeg binary (auto-downloaded if absent) and decodes to raw
 # RGB frames over a pipe. No C toolchain / vendored libs — just a subprocess.
-ffmpeg-sidecar = "2.7.0"
+ffmpeg-sidecar = "2.7.1"
 # Audio playback of the input video's track (decodes the mp4/AAC audio via symphonia). Degrades
 # gracefully to silent video when no output device or audio stream is available.
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-isomp4", "symphonia-aac"] }

@@ -9,11 +9,11 @@ let
   };
   # rust-overlay gives the exact rustc that Cargo.toml's rust-version and the Containerfile's rust:1.100.0 pin.
   rustOverlay = fetchTarball {
-    url = "https://github.com/oxalica/rust-overlay/archive/8bbfc858c7b85f5e6ed6d6cc201ffcee1bb08a9b.tar.gz";
-    sha256 = "0dk7kbba29zgdn1ydsr59ipfbn1rjwljcs73cclg0zwl2rninv1n";
+    url = "https://github.com/oxalica/rust-overlay/archive/f88aa8dea8f4136a0897fd7baddb3a07481f29f6.tar.gz";
+    sha256 = "0lah2w96ilczm4snrsmqxnf5mf93l8rm8l6sp3m1pydpvjf2h652";
   };
   pkgs = import nixpkgs { overlays = [ (import rustOverlay) ]; };
-  rust = pkgs.rust-bin.stable."1.100.0".default.override {
+  rust = pkgs.rust-bin.stable."1.100.1".default.override {
     extensions = [ "rustfmt" "clippy" ];
   };
   # Runtime libraries: ash and winit dlopen these, so they go on LD_LIBRARY_PATH (and the image's rpath).
