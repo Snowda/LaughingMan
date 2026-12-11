@@ -7,7 +7,7 @@ let
     url = "https://github.com/NixOS/nixpkgs/archive/02c087f3fe673c9e317f206a627cb6b910336dbe.tar.gz";
     sha256 = "1l60ar0j7j7jrrg4r7j4kscrih0qn2n0lslffzflhv86lyq650r2";
   };
-  # rust-overlay gives the exact rustc that Cargo.toml's rust-version and the Containerfile's rust:1.100.0 pin.
+  # rust-overlay gives the exact rustc that Cargo.toml's rust-version and the Containerfile's rust:1.100.1 pin.
   rustOverlay = fetchTarball {
     url = "https://github.com/oxalica/rust-overlay/archive/f88aa8dea8f4136a0897fd7baddb3a07481f29f6.tar.gz";
     sha256 = "0lah2w96ilczm4snrsmqxnf5mf93l8rm8l6sp3m1pydpvjf2h652";

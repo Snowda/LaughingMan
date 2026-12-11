@@ -17,7 +17,7 @@
 
 # ---- Builder ---------------------------------------------------------------
 # The toolchain and every build and runtime package come from shell.nix, so its Nix pins are the
-# only source of package versions (rustc 1.100.0, as Cargo.toml's rust-version pins).
+# only source of package versions (rustc 1.100.1, as Cargo.toml's rust-version pins).
 FROM docker.io/nixos/nix:2.31.5 AS builder
 COPY shell.nix /etc/laughing-man-build/shell.nix
 # Realise the shell in its own layer, so a source change does not download the toolchain again.

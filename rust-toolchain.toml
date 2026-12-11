@@ -1,0 +1,6 @@
+# Pins the toolchain so local builds and CI use the identical compiler.
+# Keep the channel in lockstep with package.rust-version in Cargo.toml.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
