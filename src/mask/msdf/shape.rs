@@ -83,11 +83,11 @@ fn corners_of(segments: &[ColoredSegment], sin_alpha: f64) -> Vec<usize> {
     let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
         return Vec::new();
     };
-    let wrap: Option<usize> = last.segment.corners_into(&first.segment, sin_alpha).then_some(0);
+    let wrap: Option<usize> = last.segment.has_corner_into(&first.segment, sin_alpha).then_some(0);
     let inner = segments
         .windows(2)
         .enumerate()
-        .filter(|(_, pair)| pair[0].segment.corners_into(&pair[1].segment, sin_alpha))
+        .filter(|(_, pair)| pair[0].segment.has_corner_into(&pair[1].segment, sin_alpha))
         .map(|(i, _)| i + 1);
     wrap.into_iter().chain(inner).collect()
 }

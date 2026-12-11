@@ -26,7 +26,7 @@ pub fn sign_match(raw: &[f32], inside: &[u32], width: u32, x: u32, y: u32) -> i3
 }
 
 // Whether the RGB of (x, y) flips: its own verdict, or on 0.5 the sum of its neighbors' verdicts.
-pub fn rgb_flips(raw: &[f32], inside: &[u32], width: u32, height: u32, x: u32, y: u32) -> bool {
+pub fn does_rgb_flip(raw: &[f32], inside: &[u32], width: u32, height: u32, x: u32, y: u32) -> bool {
     let own: i32 = sign_match(raw, inside, width, x, y);
     if own != 0i32 {
         return own < 0i32;
@@ -47,12 +47,12 @@ pub fn rgb_flips(raw: &[f32], inside: &[u32], width: u32, height: u32, x: u32, y
     return sum < 0i32;
 }
 
-/// Lane `c` (0..4) of the sign-corrected texel (x, y): RGB by [`rgb_flips`], alpha by its own sign.
+/// Lane `c` (0..4) of the sign-corrected texel (x, y): RGB by [`does_rgb_flip`], alpha by its own sign.
 pub fn signed_lane(raw: &[f32], inside: &[u32], width: u32, height: u32, x: u32, y: u32, c: u32) -> f32 {
     let v: f32 = raw[(y * width + x) * 4u32 + c];
     let mut flip: bool = false;
     if c < 3u32 {
-        flip = rgb_flips(raw, inside, width, height, x, y);
+        flip = does_rgb_flip(raw, inside, width, height, x, y);
     } else {
         let above: bool = v > 0.5f32;
         let is_in: bool = is_inside(inside, width, x, y);

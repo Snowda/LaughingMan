@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use super::roots::{same, solve_cubic, solve_quadratic};
+use super::roots::{is_same, solve_cubic, solve_quadratic};
 use crate::mask::msdf::kernel::mtsdf::Seg;
 use crate::mask::msdf::segment::Point;
 
@@ -18,7 +18,7 @@ pub struct Crossings {
 }
 
 // Tuple `<` on floats: lexicographic, false on a NaN.
-fn tuple_lt(a: &[f64], b: &[f64]) -> bool {
+fn is_tuple_lt(a: &[f64], b: &[f64]) -> bool {
     for (i, (x, y)) in a.iter().zip(b).enumerate() {
         match x.partial_cmp(y) {
             Some(Ordering::Equal) if i + 1 < a.len() => {}
@@ -47,7 +47,7 @@ fn linear_crossings(p0: Point, off: Point, y: f64) -> Crossings {
 // The shared tail of the curve crossings: a crossing exactly at the end point, then the balance.
 fn finish(c: &mut Crossings, mut next_dy: i32, y: f64, ends: [Point; 2], end_below: bool, max: usize) {
     let [first, last] = ends;
-    if same(last.y, y) {
+    if is_same(last.y, y) {
         if next_dy > 0 && c.total > 0 {
             c.total -= 1;
             next_dy = -1;
@@ -79,7 +79,7 @@ fn finish(c: &mut Crossings, mut next_dy: i32, y: f64, ends: [Point; 2], end_bel
 fn start(c: &mut Crossings, p0: Point, start_below: bool, y: f64) -> i32 {
     let mut next_dy: i32 = step(y, p0.y);
     c.xs[0] = p0.x;
-    if same(p0.y, y) {
+    if is_same(p0.y, y) {
         if start_below {
             c.deltas[0] = 1;
             c.total = 1;
@@ -112,7 +112,7 @@ fn roots_into(c: &mut Crossings, roots: &[f64], mut next_dy: i32, at: impl Fn(f6
 fn quad_crossings(p: [Point; 3], y: f64) -> Crossings {
     let [p0, p1, p2] = p;
     let mut c: Crossings = Crossings::default();
-    let next_dy: i32 = start(&mut c, p0, tuple_lt(&[p0.y, p0.y], &[p1.y, p2.y]), y);
+    let next_dy: i32 = start(&mut c, p0, is_tuple_lt(&[p0.y, p0.y], &[p1.y, p2.y]), y);
     let ab: Point = p1 - p0;
     let br: Point = p2 - p1 - ab;
     let mut roots: [f64; 2] = solve_quadratic(br.y, 2.0 * ab.y, p0.y - y);
@@ -120,14 +120,14 @@ fn quad_crossings(p: [Point; 3], y: f64) -> Crossings {
         roots.swap(0, 1);
     }
     let next_dy: i32 = roots_into(&mut c, &roots, next_dy, |t| (p0.x + 2.0 * t * ab.x + t * t * br.x, ab.y + t * br.y));
-    finish(&mut c, next_dy, y, [p0, p2], tuple_lt(&[p2.y, p2.y], &[p1.y, p0.y]), 2);
+    finish(&mut c, next_dy, y, [p0, p2], is_tuple_lt(&[p2.y, p2.y], &[p1.y, p0.y]), 2);
     c
 }
 
 fn cubic_crossings(p: [Point; 4], y: f64) -> Crossings {
     let [p0, p1, p2, p3] = p;
     let mut c: Crossings = Crossings::default();
-    let next_dy: i32 = start(&mut c, p0, tuple_lt(&[p0.y, p0.y, p0.y], &[p1.y, p2.y, p3.y]), y);
+    let next_dy: i32 = start(&mut c, p0, is_tuple_lt(&[p0.y, p0.y, p0.y], &[p1.y, p2.y, p3.y]), y);
     let v12: Point = p2 - p1;
     let ab: Point = p1 - p0;
     let br: Point = v12 - ab;
@@ -144,7 +144,7 @@ fn cubic_crossings(p: [Point; 4], y: f64) -> Crossings {
     }
     let at = |t: f64| (p0.x + 3.0 * t * ab.x + 3.0 * t * t * br.x + t * t * t * a3.x, ab.y + 2.0 * t * br.y + t * t * a3.y);
     let next_dy: i32 = roots_into(&mut c, &roots, next_dy, at);
-    finish(&mut c, next_dy, y, [p0, p3], tuple_lt(&[p3.y, p3.y, p3.y], &[p2.y, p1.y, p0.y]), 3);
+    finish(&mut c, next_dy, y, [p0, p3], is_tuple_lt(&[p3.y, p3.y, p3.y], &[p2.y, p1.y, p0.y]), 3);
     c
 }
 

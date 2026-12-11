@@ -62,13 +62,13 @@ pub fn match_frame(labels: &[Label], masks: &[Bbox], min_coverage: f32) -> Frame
     let false_positives: usize = masks
         .iter()
         .zip(used.iter())
-        .filter(|(m, is_used)| !**is_used && !in_ignore_region(m, labels))
+        .filter(|(m, is_used)| !**is_used && !is_in_ignore_region(m, labels))
         .count();
     FrameMatch { covered_by, false_positives }
 }
 
 /// True when the mask's center lies inside an ignored label's box.
-fn in_ignore_region(mask: &Bbox, labels: &[Label]) -> bool {
+fn is_in_ignore_region(mask: &Bbox, labels: &[Label]) -> bool {
     let (cx, cy) = ((mask.x1 + mask.x2) * 0.5, (mask.y1 + mask.y2) * 0.5);
     labels
         .iter()

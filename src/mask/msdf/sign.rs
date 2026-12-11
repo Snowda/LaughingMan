@@ -16,7 +16,7 @@ pub fn inside_mask(segs: &[Seg], w: u32, h: u32, fill: FillRule) -> Vec<u32> {
     mask.par_chunks_mut(u32_to_usize(w).max(1)).zip(0..h).for_each(|(row, y)| {
         let scanline: Scanline = Scanline::new(segs, f64::from(y) + 0.5);
         let mut cursor: Cursor<'_> = scanline.cursor();
-        row.iter_mut().zip(0..w).for_each(|(cell, x)| *cell = u32::from(cursor.filled(f64::from(x) + 0.5, fill)));
+        row.iter_mut().zip(0..w).for_each(|(cell, x)| *cell = u32::from(cursor.is_filled(f64::from(x) + 0.5, fill)));
     });
     mask
 }

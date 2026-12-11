@@ -1,12 +1,12 @@
 //! MSDF error correction (fdsm `correct_error`, default configuration). The per-texel test is the
-//! corrector kernel's `texel_error`: the GPU runs the shader, the CPU runs its shadow.
+//! corrector kernel's `has_texel_error`: the GPU runs the shader, the CPU runs its shadow.
 
 use aspire::std::{F32Vec3, F64Vec2, StorageBuffer, UVec4};
 use image::RgbaImage;
 use rayon::prelude::*;
 
 use super::gpu::Kernels;
-use super::kernel::mtsdf::{CorrectParams, median32, texel_error};
+use super::kernel::mtsdf::{CorrectParams, has_texel_error, median32};
 use super::prepare::Prepared;
 use super::shape::{ColoredContour, Shape};
 use super::sign::Mtsdf;
@@ -89,7 +89,7 @@ pub fn correct_error(sdf: &mut Mtsdf, shape: &Shape<ColoredContour>, prepared: &
     let corners: Vec<u32> = corner_flags(shape, w, h);
     let field: Vec<f32> = sdf.as_raw().clone();
     let (segs, field_buf, corner_buf) = (StorageBuffer::new(&prepared.segs), StorageBuffer::new(&field), StorageBuffer::new(&corners));
-    sdf.par_chunks_mut(4).zip(0..w * h).filter(|(_, i)| texel_error(segs, field_buf, corner_buf, k, i % w, i / w)).for_each(|(px, _)| {
+    sdf.par_chunks_mut(4).zip(0..w * h).filter(|(_, i)| has_texel_error(segs, field_buf, corner_buf, k, i % w, i / w)).for_each(|(px, _)| {
         let m: f32 = median32(F32Vec3::new(px[0], px[1], px[2]));
         px[..3].fill(m);
     });

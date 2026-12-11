@@ -1,4 +1,4 @@
-// Probe `n` of [`texel_is_artifact`]: 12 straight, then 24 diagonal.
+// Probe `n` of [`is_texel_artifact`]: 12 straight, then 24 diagonal.
 pub fn probe(field: &[f32], k: CorrectParams, j: Judge, x: u32, y: u32, n: u32) -> Probe {
     if n < STRAIGHT_PROBES {
         return straight_probe(field, k, j, x, y, n);
@@ -8,13 +8,13 @@ pub fn probe(field: &[f32], k: CorrectParams, j: Judge, x: u32, y: u32, n: u32) 
 
 // msdfgen `findErrors` for one texel, field test (pass 0) then exact test (pass 1), in one loop. The
 // driver inlines each call site of `texel`, and 72 of them took minutes to compile.
-pub fn texel_is_artifact(segs: &[Seg], field: &[f32], k: CorrectParams, by_field: Judge, x: u32, y: u32) -> bool {
+pub fn is_texel_artifact(segs: &[Seg], field: &[f32], k: CorrectParams, by_field: Judge, x: u32, y: u32) -> bool {
     let mut hit: bool = false;
     for i in 0u32..(2u32 * PROBES) {
         if !hit {
             let pass: u32 = i / PROBES;
             let j: Judge = Judge { span: 0.0f64, protected: by_field.protected | pass, exact: pass, dir: by_field.dir, at: by_field.at, msd: by_field.msd };
-            hit = evaluate(segs, field, k, j, probe(field, k, j, x, y, i % PROBES));
+            hit = is_probe_artifact(segs, field, k, j, probe(field, k, j, x, y, i % PROBES));
         }
     }
     return hit;
@@ -46,7 +46,7 @@ pub fn edge_between(a: F32Vec3, b: F32Vec3) -> u32 {
 }
 
 // msdfgen `protectExtremeChannels` of one pair, for the texel at `a` (`own_is_a`) or at `b` of the ordered pair.
-pub fn pair_protects(field: &[f32], k: CorrectParams, ax: u32, ay: u32, bx: u32, by: u32, own_is_a: bool) -> bool {
+pub fn does_pair_protect(field: &[f32], k: CorrectParams, ax: u32, ay: u32, bx: u32, by: u32, own_is_a: bool) -> bool {
     let ca: F32Vec3 = rgb_at(field, k.width, ax, ay);
     let cb: F32Vec3 = rgb_at(field, k.width, bx, by);
     let ma: f32 = median32(ca);
@@ -77,7 +77,7 @@ pub fn step(v: u32, d: u32, size: u32) -> u32 {
 
 // msdfgen `protectEdges` gathered: whether any of the 8 pairs the texel is in protects it.
 // Pairs `2p` hold the texel as `a`, its neighbor at offset `p` as `b`. Pairs `2p + 1` are mirrored.
-pub fn edge_protected(field: &[f32], k: CorrectParams, x: u32, y: u32) -> bool {
+pub fn is_edge_protected(field: &[f32], k: CorrectParams, x: u32, y: u32) -> bool {
     let mut hit: bool = false;
     for n in 0u32..8u32 {
         // Offset `p` in steps: right, up, up-right, up-left.
@@ -102,9 +102,9 @@ pub fn edge_protected(field: &[f32], k: CorrectParams, x: u32, y: u32) -> bool {
         let ny: u32 = step(y, dy, k.height);
         if !hit && nx < k.width && ny < k.height {
             if own_is_a {
-                hit = pair_protects(field, k, x, y, nx, ny, true);
+                hit = does_pair_protect(field, k, x, y, nx, ny, true);
             } else {
-                hit = pair_protects(field, k, nx, ny, x, y, false);
+                hit = does_pair_protect(field, k, nx, ny, x, y, false);
             }
         }
     }
@@ -136,22 +136,22 @@ pub fn pack_rgba8(r: f32, g: f32, b: f32, a: f32) -> u32 {
 }
 
 /// Whether error correction sets texel (x, y) to its median. `corners` holds 1 per corner-protected texel.
-pub fn texel_error(segs: &[Seg], field: &[f32], corners: &[u32], k: CorrectParams, x: u32, y: u32) -> bool {
+pub fn has_texel_error(segs: &[Seg], field: &[f32], corners: &[u32], k: CorrectParams, x: u32, y: u32) -> bool {
     let mut protected: u32 = corners[y * k.width + x];
-    if edge_protected(field, k, x, y) {
+    if is_edge_protected(field, k, x, y) {
         protected = 1u32;
     }
     let at: F64Vec2 = F64Vec2::new(f64::from(x) + 0.5f64, f64::from(y) + 0.5f64);
     let none: F64Vec2 = F64Vec2::new(0.0f64, 0.0f64);
     let by_field: Judge = Judge { span: 0.0f64, protected: protected, exact: 0u32, dir: none, at: at, msd: rgb_at(field, k.width, x, y) };
-    return texel_is_artifact(segs, field, k, by_field, x, y);
+    return is_texel_artifact(segs, field, k, by_field, x, y);
 }
 
 /// The corrected texel (x, y) as packed RGBA8.
 pub fn corrected_texel(segs: &[Seg], field: &[f32], corners: &[u32], k: CorrectParams, x: u32, y: u32) -> u32 {
     let msd: F32Vec3 = rgb_at(field, k.width, x, y);
     let alpha: f32 = field[(y * k.width + x) * 4u32 + 3u32];
-    if texel_error(segs, field, corners, k, x, y) {
+    if has_texel_error(segs, field, corners, k, x, y) {
         let m: f32 = median32(msd);
         return pack_rgba8(m, m, m, alpha);
     }

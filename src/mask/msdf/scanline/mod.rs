@@ -15,7 +15,7 @@ pub enum FillRule {
 }
 
 impl FillRule {
-    const fn fills(self, winding: i32) -> bool {
+    const fn does_fill(self, winding: i32) -> bool {
         match self {
             Self::Nonzero => winding != 0,
             Self::Odd => winding % 2 != 0,
@@ -82,8 +82,8 @@ impl Cursor<'_> {
     }
 
     /// Whether the shape is inside at `x` under `rule`.
-    pub fn filled(&mut self, x: f64, rule: FillRule) -> bool {
+    pub fn is_filled(&mut self, x: f64, rule: FillRule) -> bool {
         let winding: i32 = self.move_to(x).map_or(0, |i| self.scanline.totals[i]);
-        rule.fills(winding)
+        rule.does_fill(winding)
     }
 }

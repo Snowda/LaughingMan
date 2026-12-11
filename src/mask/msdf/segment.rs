@@ -120,7 +120,7 @@ impl Segment {
 
     /// True when the turn from `self` into `next` is sharper than `asin(sin_alpha)`.
     #[must_use]
-    pub fn corners_into(&self, next: &Self, sin_alpha: f64) -> bool {
+    pub fn has_corner_into(&self, next: &Self, sin_alpha: f64) -> bool {
         let a: Point = self.direction_at_end();
         let b: Point = next.direction_at_start();
         if dot2(a, b) <= 0.0 {

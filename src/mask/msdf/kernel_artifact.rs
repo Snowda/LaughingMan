@@ -19,7 +19,7 @@ pub fn shift(o: f32, a_weight: f64, a_psd: f32, m: f32) -> f32 {
 }
 
 // msdfgen `BaseArtifactClassifier::evaluate`, or with `exact` 1, `ShapeDistanceChecker::ArtifactClassifier::evaluate`.
-pub fn evaluate(segs: &[Seg], field: &[f32], k: CorrectParams, j: Judge, pr: Probe) -> bool {
+pub fn is_probe_artifact(segs: &[Seg], field: &[f32], k: CorrectParams, j: Judge, pr: Probe) -> bool {
     if j.exact == 0u32 {
         return (pr.flags & ARTIFACT) != 0u32;
     }
@@ -44,7 +44,7 @@ pub fn evaluate(segs: &[Seg], field: &[f32], k: CorrectParams, j: Judge, pr: Pro
     return MIN_IMPROVE_RATIO * ((median32(moved) as f64) - ref_psd).abs() < ((median32(old) as f64) - ref_psd).abs();
 }
 
-pub fn in_range(t: f32) -> bool {
+pub fn is_in_range(t: f32) -> bool {
     return t > ARTIFACT_T_EPSILON && t < (1.0f32 - ARTIFACT_T_EPSILON);
 }
 
@@ -76,7 +76,7 @@ pub fn linear_probe(j: Judge, am: f32, a: F32Vec3, b: F32Vec3, c: u32) -> Probe 
     }
     let da: f32 = lane_step(a, c);
     let t: f32 = div32(da, da - lane_step(b, c));
-    if !in_range(t) {
+    if !is_in_range(t) {
         return no_probe();
     }
     let xm: f32 = median32(mix3(a, b, t));

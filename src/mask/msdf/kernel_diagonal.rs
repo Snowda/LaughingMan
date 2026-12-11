@@ -48,7 +48,7 @@ pub fn diagonal_probe(j: Judge, am: f32, a: F32Vec3, b: F32Vec3, c: F32Vec3, d: 
         root = roots.y;
     }
     let t: f32 = root as f32;
-    if !in_range(t) {
+    if !is_in_range(t) {
         return no_probe();
     }
     let xm: f32 = patch_median(a, l, q, t);
